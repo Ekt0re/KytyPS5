@@ -149,7 +149,8 @@ void ParseAhead::ParseJob(const Job& job) {
 AheadStop ParseAhead::Walk(const Job& job, AheadState& state) {
 	struct Cursor {
 		std::vector<uint32_t> data;
-		size_t                offset = 0;
+		size_t                offset  = 0;
+		uint64_t              address = 0; // guest address of data[0]
 	};
 	uint64_t budget = MaxDwords;
 	auto     copy   = [&](uint64_t address, uint64_t dwords, std::vector<uint32_t>& out) {
@@ -161,6 +162,7 @@ AheadStop ParseAhead::Walk(const Job& job, AheadState& state) {
 	};
 	std::vector<Cursor> stack;
 	stack.emplace_back();
+	stack.back().address = reinterpret_cast<uint64_t>(job.commands.data());
 	if (!copy(reinterpret_cast<uint64_t>(job.commands.data()), job.commands.size(), stack.back().data)) {
 		return AheadStop::Unreadable;
 	}
@@ -231,6 +233,7 @@ AheadStop ParseAhead::Walk(const Job& job, AheadState& state) {
 					cursor.offset += length;
 					if (dwords == 0) break;
 					Cursor next;
+					next.address = address;
 					if (!copy(address, dwords, next.data)) return AheadStop::Unreadable;
 					if (chain) {
 						stack.back() = std::move(next);
@@ -262,6 +265,7 @@ AheadStop ParseAhead::Walk(const Job& job, AheadState& state) {
 				}
 				if (target != 0 && dwords != 0) {
 					Cursor next;
+					next.address = target;
 					if (!copy(target, dwords, next.data)) return AheadStop::Unreadable;
 					stack.back() = std::move(next);
 				}
@@ -280,7 +284,18 @@ AheadStop ParseAhead::Walk(const Job& job, AheadState& state) {
 			}
 			case Pm4::IT_REWIND:
 				// The guest patches what follows and then releases the rewind.
-				if (body.empty() || (body[0] & 0x80000000u) == 0) return AheadStop::Rewind;
+				if (body.empty()) return AheadStop::Malformed;
+				if ((body[0] & 0x80000000u) == 0) {
+					// Wait (bounded) for the release, then read the rest of the buffer again.
+					if (!WaitRewind(cursor.address + (cursor.offset + 1) * 4u)) return AheadStop::Rewind;
+					const uint64_t rest_dwords = cursor.data.size() - cursor.offset;
+					std::vector<uint32_t> rest;
+					if (!m_hooks.read(cursor.address + cursor.offset * 4u, (rest.resize(rest_dwords), rest.data()),
+					                  rest_dwords * 4u)) {
+						return AheadStop::Unreadable;
+					}
+					std::copy(rest.begin(), rest.end(), cursor.data.begin() + static_cast<ptrdiff_t>(cursor.offset));
+				}
 				cursor.offset += length;
 				break;
 			default:
@@ -293,6 +308,33 @@ AheadStop ParseAhead::Walk(const Job& job, AheadState& state) {
 	return AheadStop::None;
 }
 
+bool ParseAhead::WaitRewind(uint64_t address) {
+	if (m_rewind_wait.count() <= 0) return false;
+	const auto start    = std::chrono::steady_clock::now();
+	const auto deadline = start + m_rewind_wait;
+	m_rewind_waits.fetch_add(1, std::memory_order_relaxed);
+	bool released = false;
+	for (;;) {
+		uint32_t value = 0;
+		if (!m_hooks.read(address, &value, sizeof(value))) break;
+		if ((value & 0x80000000u) != 0) {
+			released = true;
+			break;
+		}
+		{
+			std::scoped_lock lock(m_mutex);
+			if (m_stop) break;
+		}
+		if (std::chrono::steady_clock::now() >= deadline) break;
+		std::this_thread::sleep_for(std::chrono::microseconds(100));
+	}
+	m_rewind_wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                                     std::chrono::steady_clock::now() - start)
+	                                                     .count()),
+	                           std::memory_order_relaxed);
+	return released;
+}
+
 ParseAhead::Stats ParseAhead::GetStats() const {
 	Stats stats;
 	stats.submissions = m_submissions.load(std::memory_order_relaxed);
@@ -301,6 +343,8 @@ ParseAhead::Stats ParseAhead::GetStats() const {
 	stats.speculative = m_speculative.load(std::memory_order_relaxed);
 	stats.dwords      = m_dwords.load(std::memory_order_relaxed);
 	stats.busy_ns     = m_busy_ns.load(std::memory_order_relaxed);
+	stats.rewind_waits   = m_rewind_waits.load(std::memory_order_relaxed);
+	stats.rewind_wait_ns = m_rewind_wait_ns.load(std::memory_order_relaxed);
 	for (size_t i = 0; i < stats.stops.size(); i++) stats.stops[i] = m_stops[i].load(std::memory_order_relaxed);
 	return stats;
 }

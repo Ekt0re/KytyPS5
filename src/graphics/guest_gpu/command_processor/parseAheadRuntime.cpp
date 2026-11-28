@@ -174,7 +174,7 @@ void Report(Runtime& rt) {
 	    "spec_match=%llu diff_addr=%llu diff_ud=%llu diff_cs=%llu diff_stages=%llu diff_packet=%llu "
 	    "ahead_avg=%llu ahead_min=%llu check_us=%llu parse_busy_ms=%llu parse_subs=%llu parse_ops=%llu "
 	    "parse_kdw=%llu stop_rewind=%llu stop_unreadable=%llu stop_malformed=%llu stop_depth=%llu "
-	    "stop_error=%llu feed_dropped=%llu feed_max_depth=%llu\n",
+	    "stop_error=%llu feed_dropped=%llu feed_max_depth=%llu rewind_waits=%llu rewind_wait_ms=%llu\n",
 	    static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(now - rt.started).count()),
 	    (unsigned long long)d(e.ops, l.ops), (unsigned long long)found,
 	    (unsigned long long)d(e.behind, l.behind), (unsigned long long)d(e.missing, l.missing),
@@ -195,7 +195,9 @@ void Report(Runtime& rt) {
 	    (unsigned long long)d(ps.stops[3], rt.last_parse.stops[3]),
 	    (unsigned long long)d(ps.stops[4], rt.last_parse.stops[4]),
 	    (unsigned long long)d(ps.stops[5], rt.last_parse.stops[5]), (unsigned long long)fs.dropped,
-	    (unsigned long long)fs.max_depth);
+	    (unsigned long long)fs.max_depth,
+	    (unsigned long long)d(ps.rewind_waits, rt.last_parse.rewind_waits),
+	    (unsigned long long)(d(ps.rewind_wait_ns, rt.last_parse.rewind_wait_ns) / 1000000u));
 	std::fflush(stdout);
 	rt.last          = rt.exec;
 	rt.exec.ahead_min = UINT64_MAX;
@@ -224,6 +226,9 @@ void Start(RenderContext& renderer, Sink sink) {
 	};
 	if (GetMode() == Mode::Feed) hooks.on_op = std::move(sink);
 	rt->parse = std::make_unique<ParseAhead>(rt->feed, std::move(hooks));
+	// KYTY_PARSE_AHEAD_REWIND_MS (default 200): wait at unreleased rewinds (0: stop the submission).
+	const char* rewind = std::getenv("KYTY_PARSE_AHEAD_REWIND_MS");
+	rt->parse->SetRewindWait(std::chrono::milliseconds(rewind != nullptr ? std::atoi(rewind) : 200));
 	g_runtime = rt;
 	std::printf("ParseAhead: decoding submissions ahead of the command thread (mode %d)\n",
 	            static_cast<int>(GetMode()));

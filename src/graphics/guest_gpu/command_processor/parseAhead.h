@@ -4,6 +4,7 @@
 #include "graphics/guest_gpu/command_processor/aheadFeed.h"
 
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -61,9 +62,12 @@ public:
 	void ResetQueue(uint32_t queue);
 	// Waits until every job submitted so far is parsed (or runs them here without a thread).
 	void Drain();
+	// How long the parse waits at an unreleased REWIND for the guest to release it (0: stop there).
+	void SetRewindWait(std::chrono::milliseconds wait) { m_rewind_wait = wait; }
 
 	struct Stats {
 		uint64_t submissions = 0, packets = 0, ops = 0, speculative = 0, dwords = 0, busy_ns = 0;
+		uint64_t rewind_waits = 0, rewind_wait_ns = 0;
 		std::array<uint64_t, static_cast<size_t>(AheadStop::Count)> stops {};
 	};
 	[[nodiscard]] Stats GetStats() const;
@@ -83,6 +87,7 @@ private:
 	void      ParseJob(const Job& job);
 	AheadStop Walk(const Job& job, AheadState& state);
 	AheadState& State(uint32_t queue);
+	bool        WaitRewind(uint64_t address);
 
 	AheadFeed&      m_feed;
 	ParseAheadHooks m_hooks;
@@ -98,6 +103,9 @@ private:
 	std::atomic<uint64_t> m_submissions {0}, m_packets {0}, m_ops {0}, m_speculative {0},
 	    m_dwords {0}, m_busy_ns {0};
 	std::array<std::atomic<uint64_t>, static_cast<size_t>(AheadStop::Count)> m_stops {};
+
+	std::chrono::milliseconds m_rewind_wait {0};
+	std::atomic<uint64_t>     m_rewind_waits {0}, m_rewind_wait_ns {0};
 
 	std::thread m_thread;
 };

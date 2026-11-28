@@ -28,7 +28,16 @@ public:
 			const auto base = reinterpret_cast<uint64_t>(buffer->data());
 			const auto end  = base + buffer->size() * 4u;
 			if (address >= base && address + size <= end) {
-				std::memcpy(out, reinterpret_cast<const void*>(address), size);
+				// Word-wise atomic loads: a test's "guest" thread writes concurrently.
+				auto* src = reinterpret_cast<uint32_t*>(address);
+				auto* dst = static_cast<uint32_t*>(out);
+				if (address % 4u != 0 || size % 4u != 0) {
+					std::memcpy(out, src, size);
+					return true;
+				}
+				for (uint64_t i = 0; i < size / 4u; i++) {
+					dst[i] = std::atomic_ref<uint32_t>(src[i]).load(std::memory_order_acquire);
+				}
 				return true;
 			}
 		}
@@ -290,6 +299,31 @@ TEST(ParseAhead, UnreleasedRewindStops) {
 	const auto stats = f.parse->GetStats();
 	EXPECT_EQ(stats.stops[static_cast<size_t>(AheadStop::Rewind)], 1u);
 	EXPECT_EQ(stats.stops[static_cast<size_t>(AheadStop::None)], 1u);
+}
+
+// The guest patches what follows a REWIND and then releases it: the parse waits and reads the
+// patched packets.
+TEST(ParseAhead, RewindWaitsForReleaseAndRereads) {
+	Fixture              f(true);
+	f.parse->SetRewindWait(std::chrono::milliseconds(2000));
+	std::vector<uint32_t> s;
+	Dispatch(s, 1);
+	s.insert(s.end(), {KYTY_PM4(2, Pm4::IT_REWIND, 0), 0u});
+	Dispatch(s, 99); // patched to 2 before the release
+	const auto span = f.Buffer(s);
+	auto*      words = const_cast<uint32_t*>(span.data());
+	f.parse->Submit(0, 1, span);
+	std::thread guest([&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		std::atomic_ref<uint32_t>(words[8]).store(2u);
+		std::atomic_ref<uint32_t>(words[6]).store(0x80000000u);
+	});
+	guest.join();
+	f.parse->Drain();
+	const auto ops = f.All(0);
+	ASSERT_EQ(ops.size(), 2u);
+	EXPECT_EQ(ops[1].groups[0], 2u);
+	EXPECT_EQ(f.parse->GetStats().rewind_waits, 1u);
 }
 
 TEST(ParseAhead, StateErrorsAndUnreadableBuffersStop) {
