@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
@@ -22,7 +23,7 @@ namespace {
 
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data, const Profile& profile,
-                                  bool emit_debug_info) {
+                                  bool emit_debug_info, EmitStats* stats) {
 	using namespace Emitter;
 
 	if (!program.srt_plan_complete || !program.resource_tracking_complete ||
@@ -78,7 +79,35 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
 	                            "main", state.interface_variables);
 
-	return state.builder.Build();
+	auto spirv = state.builder.Build();
+	if (stats != nullptr) {
+		*stats             = {};
+		stats->total_words = spirv.size();
+		std::vector<EmitContributor> entries;
+		entries.reserve(state.emit_contributors.size() + 1u);
+		uint64_t attributed = 0u;
+		for (const auto& [key, entry]: state.emit_contributors) {
+			(void)key;
+			attributed += entry.words;
+			entries.push_back(entry);
+		}
+		if (spirv.size() > attributed) {
+			entries.push_back({.kind       = "other",
+			                   .resource   = 0u,
+			                   .candidates = 0u,
+			                   .accesses   = 1u,
+			                   .words      = spirv.size() - attributed});
+		}
+		std::ranges::sort(entries, [](const EmitContributor& a, const EmitContributor& b) {
+			return a.words > b.words;
+		});
+		const auto count = std::min<size_t>(entries.size(), stats->top_contributors.size());
+		stats->contributor_count = static_cast<uint32_t>(count);
+		for (size_t i = 0; i < count; ++i) {
+			stats->top_contributors[i] = entries[i];
+		}
+	}
+	return spirv;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv

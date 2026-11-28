@@ -5,6 +5,8 @@
 #include "common/stringUtils.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <array>
+#include <cstdint>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
@@ -15,6 +17,20 @@ enum class FloatMinMax : uint8_t {
 	Cascade,        // Results differ; lower with compares and selects.
 	OtherNanSelect, // The other source for one NaN, a canonical NaN for two: fix the pair.
 	Exact,          // The other source for one NaN, the left source for two.
+};
+
+struct EmitContributor {
+	const char* kind       = "";
+	uint32_t    resource   = 0;
+	uint32_t    candidates = 0;
+	uint32_t    accesses   = 0;
+	uint64_t    words      = 0;
+};
+
+struct EmitStats {
+	uint64_t                       total_words       = 0;
+	std::array<EmitContributor, 3> top_contributors {};
+	uint32_t                       contributor_count = 0;
 };
 
 // Host device capabilities and user options that change the emitted SPIR-V. Built once per device.
@@ -82,7 +98,8 @@ bool BvhIntersectAlwaysMisses();
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data       = {},
                                   const Profile&       profile         = DefaultProfile,
-                                  bool                 emit_debug_info = false);
+                                  bool                 emit_debug_info = false,
+                                  EmitStats*           stats           = nullptr);
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv
 

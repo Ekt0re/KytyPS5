@@ -35,8 +35,9 @@ namespace Common::FaultReport {
 
 namespace {
 
-thread_local const char* t_tag = nullptr;
+thread_local const char* t_tag      = nullptr;
 thread_local char        t_name[32] {};
+thread_local const char* t_activity = nullptr;
 
 const char* BaseName(const char* path) {
 	const char* slash = std::strrchr(path, '/');
@@ -62,9 +63,17 @@ void Out(const Sink& sink, const char* fmt, ...) {
 
 void WriteThreadHeader(const Sink& sink, const char* name, unsigned long tid) {
 	Out(sink, "--- Host fault context ---\n");
-	Out(sink, "host thread: %s tid=%lu doing: %s\n",
-	    name != nullptr && name[0] != '\0' ? name : "(unnamed)", tid,
-	    t_tag != nullptr ? t_tag : "(no tag)");
+	const char* activity = t_activity;
+	std::atomic_signal_fence(std::memory_order_acquire);
+	if (activity != nullptr && activity[0] != '\0') {
+		Out(sink, "host thread: %s tid=%lu doing: %s [%s]\n",
+		    name != nullptr && name[0] != '\0' ? name : "(unnamed)", tid,
+		    t_tag != nullptr ? t_tag : "(no tag)", activity);
+	} else {
+		Out(sink, "host thread: %s tid=%lu doing: %s\n",
+		    name != nullptr && name[0] != '\0' ? name : "(unnamed)", tid,
+		    t_tag != nullptr ? t_tag : "(no tag)");
+	}
 }
 
 #if defined(__linux__)
@@ -334,6 +343,19 @@ void SetThreadTag(const char* tag, const char* name) noexcept {
 	}
 }
 
+void SetThreadActivity(const char* detail) noexcept {
+	t_activity = detail != nullptr && detail[0] != '\0' ? detail : nullptr;
+	std::atomic_signal_fence(std::memory_order_release);
+}
+
+ScopedActivity::ScopedActivity(const char* detail) noexcept : m_previous(t_activity) {
+	SetThreadActivity(detail);
+}
+
+ScopedActivity::~ScopedActivity() noexcept {
+	SetThreadActivity(m_previous);
+}
+
 void RefreshModules() {
 #if defined(__linux__)
 	if (g_refreshing.exchange(true)) return;
@@ -433,7 +455,17 @@ void WriteHostContext(const Registers& regs, const Sink& sink) {
 #if defined(__linux__)
 	char name[32] {};
 	::pthread_getname_np(::pthread_self(), name, sizeof(name));
-	WriteThreadHeader(sink, t_name[0] != '\0' ? t_name : name, static_cast<unsigned long>(::gettid()));
+	const char* activity = t_activity;
+	std::atomic_signal_fence(std::memory_order_acquire);
+	if (activity != nullptr && activity[0] != '\0') {
+		Out(sink, "--- Host fault context ---\n");
+		Out(sink, "host thread: %s tid=%lu doing: %s [%s]\n",
+		    (t_name[0] != '\0' ? t_name : name[0] != '\0' ? name : "(unnamed)"),
+		    static_cast<unsigned long>(::gettid()),
+		    t_tag != nullptr ? t_tag : "(no tag)", activity);
+	} else {
+		WriteThreadHeader(sink, t_name[0] != '\0' ? t_name : name, static_cast<unsigned long>(::gettid()));
+	}
 	char where[NAME_SIZE + 160];
 	FormatAddress(regs.pc, where, sizeof(where));
 	Out(sink, " pc       %016" PRIx64 " = %s\n", regs.pc, where);

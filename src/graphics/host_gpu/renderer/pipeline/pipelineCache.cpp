@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderStoreFailureCache.h"
 
 #include "common/assert.h"
+#include "common/faultReport.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -574,6 +575,10 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 	                                         Common::DebugCounters::Counter::ShaderCompileNs,
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
+	const auto* stage = ShaderRecompiler::StageName(key.stage);
+	char        activity[160];
+	std::snprintf(activity, sizeof(activity), "shader-emit stage=%s", stage);
+	Common::FaultReport::ScopedActivity emit_activity(activity);
 	const auto profile = SpirvProfile(m_graphics);
 	options.profile    = &profile;
 	Common::CompilePause::Scope       compile_pause;
@@ -581,6 +586,9 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
 	                                               program.specialization, push_data);
 	auto info = std::move(result.program).TakeCompiledInfo();
+	std::snprintf(activity, sizeof(activity), "shader-module stage=%s words=%zu", stage,
+	              result.spirv.size());
+	Common::FaultReport::SetThreadActivity(activity);
 
 	// The same inputs give the same module id across runs.
 	// BUMP StoreFormatVersion (pipelineSerialization.cpp) WHEN THIS FORMULA CHANGES: stored
@@ -592,9 +600,23 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
-	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
+	if (result.spirv.size() > 1'000'000u) {
+		std::fprintf(stderr,
+		             "[build] WARNING oversized shader stage=%s words=%zu contributors=%u",
+		             stage, result.spirv.size(), result.emit_stats.contributor_count);
+		for (uint32_t i = 0; i < result.emit_stats.contributor_count; ++i) {
+			const auto& c = result.emit_stats.top_contributors[i];
+			const double wpa =
+			    c.accesses != 0 ? static_cast<double>(c.words) / static_cast<double>(c.accesses)
+			                    : 0.0;
+			std::fprintf(stderr, " [%s:%u cand=%u acc=%u words=%" PRIu64 " wpa=%.1f]",
+			             c.kind != nullptr ? c.kind : "?", c.resource, c.candidates, c.accesses,
+			             c.words, wpa);
+		}
+		std::fputc('\n', stderr);
+	}
 	auto& module = program.Adopt(ShaderModule {
 	    .id             = id,
 	    .module         = CompileSPV(result.spirv, m_graphics.device),

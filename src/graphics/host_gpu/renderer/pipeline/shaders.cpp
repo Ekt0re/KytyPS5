@@ -1,5 +1,6 @@
 #include "common/shaderCompileStatus.h"
 #include "common/assert.h"
+#include "common/faultReport.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/profiler.h"
@@ -641,6 +642,7 @@ vk::Pipeline CreateHostPipeline(GraphicContext& graphics, vk::PipelineLayout lay
 
 	vk::Pipeline pipeline;
 	Common::ShaderCompileStatus::Work compile_work;
+	Common::FaultReport::ScopedActivity pipeline_activity("pipeline-create graphics");
 	const auto create_start = std::chrono::steady_clock::now();
 	// Through our own pipeline binaries when the device has them (PipelineBinaryStore).
 	const auto result =
@@ -749,6 +751,7 @@ vk::Pipeline CreateHostPipeline(GraphicContext& graphics, vk::PipelineLayout lay
 
 	vk::Pipeline pipeline;
 	Common::ShaderCompileStatus::Work compile_work;
+	Common::FaultReport::ScopedActivity pipeline_activity("pipeline-create compute");
 	const auto create_start = std::chrono::steady_clock::now();
 	// Through our own pipeline binaries when the device has them (PipelineBinaryStore).
 	const auto result =

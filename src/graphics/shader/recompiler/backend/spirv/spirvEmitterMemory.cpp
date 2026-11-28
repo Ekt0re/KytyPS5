@@ -373,6 +373,18 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 	const auto& buffer = state.program.info.buffers[root_resource];
 	const auto& handle = *inst.Arg(0).ResolveInstruction();
 	const auto selected = ctx.Arg(handle, 0);
+	const auto words_before = state.builder.FunctionWordCount();
+	struct ContributorGuard {
+		EmitterState& state;
+		uint32_t      resource;
+		uint32_t      candidates;
+		size_t        before;
+		~ContributorGuard() {
+			RecordEmitContributor(state, "indirect-buffer", resource, candidates, 1u,
+			                      state.builder.FunctionWordCount() - before);
+		}
+	} contributor_guard {state, root_resource,
+	                     static_cast<uint32_t>(buffer.indirect_resources.size()), words_before};
 	if (buffer.heap_rows) {
 		const auto* selection = handle.Arg(0).Resolve().TryInstruction();
 		if (selection != nullptr && selection->GetOpcode() == IR::ValueOpcode::GetBufferResourceIndex)
@@ -1747,6 +1759,8 @@ uint32_t GetBdaPointer(EmitterState& state, uint32_t address) {
 
 void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 	auto& state = ctx.state;
+	const auto words_before = state.builder.FunctionWordCount();
+	uint32_t   defined      = 0u;
 	for (const auto* block: state.program.blocks) {
 		for (const auto& inst: *block) {
 			const auto components = IR::BufferComponentCount(inst.GetOpcode());
@@ -1798,7 +1812,12 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 			    : LoadIndirectBuffer(ctx, buffer, memory.data_bits, components, memory.coherent);
 			state.builder.AddFunction(spv::OpReturnValue, result);
 			state.builder.AddFunction(spv::OpFunctionEnd);
+			++defined;
 		}
+	}
+	if (defined != 0u) {
+		RecordEmitContributor(state, "indirect-buffer-load-helper", 0u, 0u, defined,
+		                      state.builder.FunctionWordCount() - words_before);
 	}
 }
 
