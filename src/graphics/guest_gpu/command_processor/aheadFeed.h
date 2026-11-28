@@ -45,6 +45,8 @@ struct AheadOp {
 	uint8_t     opcode        = 0;
 	// The op lies behind a branch or COND_EXEC the parse decided from memory as it was then.
 	bool        speculative   = false;
+	// KYTY_PARSE_AHEAD=feed: this op's submission is fed to translate-ahead/lookahead from the feed.
+	bool        feed          = false;
 	uint32_t    dispatch_initiator    = 0;
 	std::array<uint32_t, 3> groups {}; // DISPATCH_DIRECT
 	uint64_t    indirect_args = 0;     // DISPATCH_INDIRECT / DRAW_*INDIRECT* (0: unknown)
