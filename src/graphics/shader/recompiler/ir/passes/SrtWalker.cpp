@@ -198,6 +198,7 @@ std::atomic<uint16_t>               g_guard_none[GuardSlots] {};
 const void*                         g_guard_table  = g_guard_none;
 std::atomic<const void*>            g_guard_counts = g_guard_none;
 std::atomic<SrtGuardedLoad>         g_guard_load   = nullptr;
+std::atomic<SrtForwardedLoad>       g_forward_load = nullptr;
 std::atomic<SrtWalkerGuardMode>     g_guard_mode   = SrtWalkerGuardMode::Off;
 std::atomic<bool>                   g_guard_count  = false;
 std::atomic<uint64_t>               g_guard_walks = 0, g_guard_served = 0, g_guard_declined = 0;
@@ -205,11 +206,19 @@ std::atomic<uint64_t>               g_guard_verified = 0, g_guard_mismatches = 0
 
 static_assert(sizeof(std::atomic<const void*>) == sizeof(void*));
 
-// Called by walker code with the load's address; bit 32 of the result says eax holds the value.
-uint64_t KYTY_SYSV_ABI GuardedLoad(uint64_t address) {
+// Called by walker code with the load's address and, for a load the walk only forwards into the
+// flattened SRT, its word + 1 (else 0); bit 32 of the result says eax holds the value.
+uint64_t KYTY_SYSV_ABI GuardedLoad(uint64_t address, uint64_t forward) {
 	uint32_t   value = 0;
 	const auto load  = g_guard_load.load(std::memory_order_relaxed);
 	const bool counting = g_guard_count.load(std::memory_order_relaxed);
+	if (forward != 0) {
+		const auto forwarded = g_forward_load.load(std::memory_order_relaxed);
+		if (forwarded != nullptr && forwarded(address, static_cast<uint32_t>(forward - 1u), value)) {
+			if (counting) g_guard_served.fetch_add(1, std::memory_order_relaxed);
+			return (uint64_t {1} << 32u) | value;
+		}
+	}
 	if (load != nullptr && load(address, value)) {
 		if (counting) g_guard_served.fetch_add(1, std::memory_order_relaxed);
 		return (uint64_t {1} << 32u) | value;
@@ -447,6 +456,7 @@ private:
 		Operand              result;
 		std::vector<Operand> args;
 		uint32_t             slot = 0, state = 0;
+		uint32_t             forward = 0; // A read only copied into flattened-SRT word forward - 1.
 		Xbyak::Label         label;
 		bool                 pending = true, referenced = false, masked = false, called = false;
 	};
@@ -484,6 +494,9 @@ private:
 	Operand Analyze(uint32_t index);
 	Operand AnalyzeRead(Node& node, const auto& arg, Operand self);
 	void Layout();
+	void MarkForwardedReads(const std::vector<Operand>& conditions, const std::vector<Operand>& reads,
+	                        const std::vector<std::vector<Operand>>& descriptors,
+	                        const std::vector<Operand>& outputs);
 	void Gate(std::vector<uint32_t>& gates, const Xbyak::Label& skip);
 	void Zero(uint32_t offset, uint32_t size);
 	void Branch(const Operand& operand, const Xbyak::Label& unknown);
@@ -810,6 +823,47 @@ WalkerCompiler::Operand WalkerCompiler::AnalyzeRead(Node& node, const auto& arg,
 	if (!vector || node.args[0].kind == Kind::Constant) return {};
 	node.args.resize(1);
 	return self;
+}
+
+// A raw read whose only use is one flattened-SRT word: no other node, condition, descriptor or
+// output takes its value, so the walk never interprets it.
+void WalkerCompiler::MarkForwardedReads(const std::vector<Operand>& conditions,
+                                        const std::vector<Operand>& reads,
+                                        const std::vector<std::vector<Operand>>& descriptors,
+                                        const std::vector<Operand>& outputs) {
+	std::vector<uint32_t> uses(m_nodes.size(), 0u), flat_uses(m_nodes.size(), 0u), flat(m_nodes.size(), 0u);
+	const auto use = [&](const Operand& operand) {
+		if (operand.kind == Kind::Node && operand.value < uses.size()) uses[operand.value]++;
+	};
+	for (const auto& node: m_nodes) {
+		for (const auto& arg: node.args) use(arg);
+		if (node.result.kind == Kind::Node && node.result.value < uses.size() &&
+		    &m_nodes[node.result.value] != &node) {
+			uses[node.result.value]++;
+		}
+	}
+	for (const auto& operand: conditions) use(operand);
+	for (const auto& words: descriptors) {
+		for (const auto& operand: words) use(operand);
+	}
+	for (const auto& operand: outputs) use(operand);
+	for (uint32_t slot = 0; slot < reads.size() && slot < m_plan.srt_reads.size(); ++slot) {
+		const auto& operand = reads[slot];
+		if (operand.kind != Kind::Node || operand.value >= uses.size()) continue;
+		flat_uses[operand.value]++;
+		flat[operand.value] = m_plan.srt_reads[slot].flat_offset;
+	}
+	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+		auto&      node = m_nodes[index];
+		const auto op   = node.inst->GetOpcode();
+		const bool read = op == ValueOpcode::LoadAddressU32 || op == ValueOpcode::ReadConstBuffer ||
+		                  op == ValueOpcode::LoadBufferU32;
+		if (read && uses[index] == 0u && flat_uses[index] == 1u && !node.referenced &&
+		    node.result == Operand {Kind::Node, index} && flat[index] < reads.size() &&
+		    flat[index] < UINT32_MAX - 1u) {
+			node.forward = flat[index] + 1u;
+		}
+	}
 }
 
 void WalkerCompiler::Layout() {
@@ -1145,6 +1199,7 @@ void WalkerCompiler::EmitRead(const Node& node) {
 		c.mov(c.rax, c.qword[c.rax]);
 		c.cmp(c.word[c.rax + c.rcx * 2], 0);
 		c.je(plain);
+		c.mov(c.r11d, node.forward);
 		c.call(m_guard);
 		c.jc(loaded);
 		c.L(plain);
@@ -1414,6 +1469,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		}
 	}
 	for (const auto value: m_outputs) outputs.push_back(Evaluate(value, 0).operand);
+	if (resources) MarkForwardedReads(conditions, reads, descriptors, outputs);
 	Layout();
 
 	Xbyak::Label pass, fail, reset;
@@ -1582,6 +1638,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	const Xbyak::Reg64 saved[] = {c.rdi, c.rsi, c.rdx, c.r8, c.r9, c.r10, c.r11};
 	for (const auto& reg: saved) c.push(reg);
 	c.mov(c.rdi, c.r10);
+	c.mov(c.rsi, c.r11);
 	c.mov(c.rcx, c.rsp);
 	c.and_(c.rsp, ~uint32_t {15});
 	c.sub(c.rsp, 16);
@@ -1664,6 +1721,10 @@ void SetSrtWalkerGuard(const void* counts, uint64_t slot_count, SrtGuardedLoad l
 	if (g_guard_mode.load(std::memory_order_relaxed) != SrtWalkerGuardMode::Off) {
 		g_guard_counts.store(counts, std::memory_order_relaxed);
 	}
+}
+
+void SetSrtWalkerForwardedLoad(SrtForwardedLoad forward) {
+	g_forward_load.store(forward, std::memory_order_relaxed);
 }
 
 void SetSrtWalkerGuardMode(SrtWalkerGuardMode mode) {

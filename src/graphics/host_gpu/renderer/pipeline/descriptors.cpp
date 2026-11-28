@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/srtGpuForward.h"
 
 #include "graphics/host_gpu/renderer/bdaGuard.h"
 
@@ -918,9 +919,40 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	ShaderRecompiler::IR::PackBufferRuntimeStrides(program.info.buffers, layout, snapshot,
 	                                               prepared.shader_data);
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
-		const std::span<const uint32_t> srt = BdaGuard::Mode() != 0
+		std::span<const uint32_t> srt = BdaGuard::Mode() != 0
 		    ? GuardHeapSlots(m_context, program, snapshot)
 		    : std::span<const uint32_t>(snapshot.flattened_srt);
+		// SRT GPU forwarding: words the walk left to the GPU are copied from the cached buffers
+		// after the upload; a word whose bytes the cache no longer holds newest is read here.
+		static thread_local std::vector<uint32_t>                  forwarded;
+		static thread_local std::vector<BufferCache::GpuWordCopy> word_copies;
+		static thread_local std::vector<uint32_t>                  word_expected;
+		word_copies.clear();
+		word_expected.clear();
+		const bool verify = !snapshot.gpu_forward_expected.empty() &&
+		                    SrtGpuForward::EnvMode() == SrtGpuForward::Mode::Verify;
+		if (!snapshot.gpu_forward.empty()) {
+			bool patched = false;
+			for (size_t entry = 0; entry < snapshot.gpu_forward.size(); ++entry) {
+				const auto [word, address] = snapshot.gpu_forward[entry];
+				if (word >= srt.size()) continue;
+				if (LibKernel::Memory::CanCopyGpuWord(address)) {
+					word_copies.push_back({address, uint64_t {word} * 4u});
+					if (verify) word_expected.push_back(snapshot.gpu_forward_expected[entry]);
+					continue;
+				}
+				if (verify) continue;
+				if (!patched) {
+					forwarded.assign(srt.begin(), srt.end());
+					patched = true;
+				}
+				uint32_t value = 0;
+				(void)LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
+				forwarded[word] = value;
+				SrtGpuForward::Add(SrtGpuForward::Counter::CpuFallback);
+			}
+			if (patched) srt = forwarded;
+		}
 		if (prepared.indirect_tables.empty()) {
 			prepared.flattened_srt = NativeUpload(m_context, srt);
 		} else {
@@ -966,6 +998,21 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				patched[binding.header_word + 1u] = static_cast<uint32_t>(table_bda >> 32u);
 			}
 			prepared.flattened_srt = NativeUpload(m_context, patched);
+		}
+		if (!snapshot.gpu_forward.empty()) {
+			auto& cache = m_context.GetBufferCache();
+			if (verify) {
+				cache.RecordGpuWordChecks(word_copies, word_expected);
+			} else {
+				for (auto& copy: word_copies) copy.dst_offset += prepared.flattened_srt.offset;
+				cache.RecordGpuWordCopies(prepared.flattened_srt.buffer, word_copies);
+				SrtGpuForward::Add(SrtGpuForward::Counter::Copied, word_copies.size());
+			}
+		}
+		if (SrtGpuForward::EnvMode() != SrtGpuForward::Mode::Off) {
+			uint64_t checked = 0;
+			const auto mismatches = m_context.GetBufferCache().PollGpuWordChecks(&checked);
+			SrtGpuForward::Report(checked, mismatches);
 		}
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {

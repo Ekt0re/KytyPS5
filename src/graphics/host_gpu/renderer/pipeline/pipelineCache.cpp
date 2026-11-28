@@ -2,6 +2,8 @@
 #include "common/perfSummary.h"
 #include "common/shaderCompileStatus.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/cache/srtReadStats.h"
+#include "graphics/host_gpu/renderer/pipeline/srtGpuForward.h"
 #include "graphics/host_gpu/renderer/pipeline/materializationMemo.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineBinaryStore.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
@@ -150,6 +152,7 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
 	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
+	const SrtReadStats::SiteScope site(SrtReadStats::Site::Table);
 	return !values.empty() &&
 	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
 }
@@ -202,7 +205,40 @@ static bool GuardedWalkerLoad(uint64_t address, uint32_t& value) {
 	if (ShaderRecompiler::IR::SrtSpeculativeThread()) {
 		return Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value));
 	}
+	if (SrtReadStats::Enabled()) {
+		const SrtReadStats::SiteScope site(SrtReadStats::Site::Walker);
+		SrtReadStats::ResetPath();
+		const bool ok = Libs::LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
+		if (ok && SrtReadStats::LastPath() != SrtReadStats::Path::None) {
+			SrtReadStats::NoteWalkerValue(value);
+		}
+		return ok;
+	}
 	return Libs::LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
+}
+
+// A walker load whose value only fills a flattened-SRT word (SrtWalker's forwarded load). With
+// SRT GPU forwarding active for the walk and the GPU's copy of the dword newest, the word is left
+// to a GPU copy after the upload instead of reading it back; otherwise it is served as above.
+static bool ForwardedWalkerLoad(uint64_t address, uint32_t flat_offset, uint32_t& value) {
+	using SrtGpuForward::Mode;
+	const auto mode = SrtGpuForward::Active();
+	if (mode == Mode::Off || ShaderRecompiler::IR::SrtSpeculativeThread() ||
+	    !Libs::LibKernel::Memory::HasGpuDirtyBytes(address, sizeof(value)) ||
+	    !Libs::LibKernel::Memory::CanCopyGpuWord(address)) {
+		return GuardedWalkerLoad(address, value);
+	}
+	if (mode == Mode::Verify) {
+		// The walk uses the bytes read back; the GPU copy is only compared with them.
+		if (!GuardedWalkerLoad(address, value)) return false;
+		SrtGpuForward::Defer(flat_offset, address, value);
+		return true;
+	}
+	// The word is overwritten on the GPU; the walk keeps the backing's (stale) bytes meanwhile.
+	value = 0;
+	(void)Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value));
+	SrtGpuForward::Defer(flat_offset, address, 0);
+	return true;
 }
 
 // What lookahead reads and checks through: the backing store (as the walks here read it when the
@@ -232,6 +268,7 @@ static void UpdateWalkerGuard() {
 	static const SrtWalkerGuardMode env_mode = [] {
 		ShaderRecompiler::IR::SetSrtWalkerGuard(ReadWatchFilter::g_counts, ReadWatchFilter::SlotCount,
 		                                        GuardedWalkerLoad);
+		ShaderRecompiler::IR::SetSrtWalkerForwardedLoad(ForwardedWalkerLoad);
 		ShaderRecompiler::IR::SetSrtWalkerGuardCounting(report);
 		const auto mode = env == nullptr || env[0] == 0 ? SrtWalkerGuardMode::On
 		                  : env[0] == '0'               ? SrtWalkerGuardMode::Off
@@ -425,6 +462,36 @@ bool PipelineCache::Program::Materialize(const ShaderRecompiler::IR::SrtRuntime&
                                          Lookahead* lookahead) {
 	using Common::PerfSummary::Add;
 	using Common::PerfSummary::Counter;
+	resources.gpu_forward.clear();
+	resources.gpu_forward_expected.clear();
+	if (const auto mode = SrtGpuForward::Refresh(); mode != SrtGpuForward::Mode::Off) {
+		// Compute only, and not where host code reads flattened-SRT words (global bases, TLAS
+		// headers): those words must hold the real bytes when the host reads them.
+		const auto& info = resource_plan.info;
+		if (resource_plan.stage == ShaderType::Compute &&
+		    !resource_plan.srt_reads.empty() && info.address_bases.empty() &&
+		    info.ray_query_tlases.empty() && !info.bvh) {
+			const SrtReadStats::ProgramScope program(resource_plan.shader_hash);
+			SrtGpuForward::Scope             scope(mode);
+			const bool                       done = MaterializeHere(runtime, memory_changes);
+			if (done) {
+				scope.Take(resources.gpu_forward, resources.gpu_forward_expected);
+			}
+			SrtGpuForward::Add(SrtGpuForward::Counter::Walks);
+			if (!resources.gpu_forward.empty()) {
+				SrtGpuForward::Add(SrtGpuForward::Counter::WalksDeferred);
+				SrtGpuForward::Add(SrtGpuForward::Counter::Deferred, resources.gpu_forward.size());
+			}
+			if (SrtReadStats::Enabled()) SrtReadStats::NoteWalkValues(resources.flattened_srt);
+			return done;
+		}
+	}
+	if (SrtReadStats::Enabled()) {
+		const SrtReadStats::ProgramScope program(resource_plan.shader_hash);
+		const bool done = MaterializeHere(runtime, memory_changes);
+		SrtReadStats::NoteWalkValues(resources.flattened_srt);
+		return done;
+	}
 	if (lookahead == nullptr || !this->lookahead || !lookahead->Active()) {
 		return MaterializeHere(runtime, memory_changes);
 	}

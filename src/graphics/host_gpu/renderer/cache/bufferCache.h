@@ -167,6 +167,20 @@ public:
 	// (toggle rb_mirror). False when the mirror does not hold the GPU's current bytes yet: the
 	// caller reads them back, and the lines are mirrored from the next submission on.
 	[[nodiscard]] bool TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size);
+	// SRT GPU forwarding (KYTY_SRT_GPU_FORWARD): whether the cached VRAM buffer over the guest
+	// dword at `address` holds its newest bytes, so a GPU copy can take them instead of a readback.
+	[[nodiscard]] bool CanCopyGpuWord(uint64_t address);
+	struct GpuWordCopy {
+		uint64_t address    = 0; // Guest address of the dword.
+		uint64_t dst_offset = 0; // Byte offset in the destination buffer.
+	};
+	// Records, into the open command buffer, copies of those dwords (CanCopyGpuWord true) into
+	// `dst`, ordered after every earlier command and before every later one.
+	void RecordGpuWordCopies(vk::Buffer dst, std::span<const GpuWordCopy> copies);
+	// Verify mode: copies the dwords into a host-visible check buffer as well and compares them
+	// with `expected` once their tick has completed. Returns mismatches found so far.
+	void RecordGpuWordChecks(std::span<const GpuWordCopy> copies, std::span<const uint32_t> expected);
+	[[nodiscard]] uint64_t PollGpuWordChecks(uint64_t* checked);
 	// Called on the GPU thread when a guest CPU write faults into GPU-written memory.
 	void SetCpuWriteListener(std::function<void(uint64_t, uint64_t)> listener) {
 		m_cpu_write_listener = std::move(listener);
@@ -356,6 +370,15 @@ private:
 	ReadbackWait::FlushThrottle                       m_flush_throttle;
 	ReadbackWait::MirrorIndex                         m_mirror_index;
 	std::unique_ptr<Buffer>                           m_mirror;
+	// SRT GPU forwarding verify mode: check slots, (slot, expected, tick) pending.
+	struct GpuWordCheck {
+		uint32_t slot = 0, expected = 0;
+		uint64_t tick = 0, address = 0;
+	};
+	std::unique_ptr<Buffer>                           m_word_checks;
+	std::vector<GpuWordCheck>                         m_word_checks_pending;
+	uint32_t                                          m_word_check_next = 0;
+	uint64_t m_word_checks_done = 0, m_word_check_mismatches = 0;
 	bool                                              m_tick_wait_env = true;
 	bool                                              m_mirror_env    = false;
 	bool                                              m_tick_wait     = false;

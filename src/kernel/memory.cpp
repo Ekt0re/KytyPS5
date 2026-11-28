@@ -1,5 +1,6 @@
 #include "kernel/memory.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
+#include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 #include "kernel/vulkanGuestBacking.h"
 
 #include "common/assert.h"
@@ -937,6 +938,32 @@ uint64_t BackingAliasSize() {
 	return g_guest_address_space->GetBackingSize();
 }
 
+// TryReadBufferBacking with KYTY_SRTGPU_STATS=1: the same reads, timed and classified.
+static bool TryReadBufferBackingCounted(Graphics::BufferCache& buffers, uint64_t vaddr, void* data,
+                                        uint64_t size) {
+	namespace Stats   = Graphics::SrtReadStats;
+	const auto start  = std::chrono::steady_clock::now();
+	const auto micros = [&] {
+		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+		                                 std::chrono::steady_clock::now() - start)
+		                                 .count());
+	};
+	if (buffers.TryReadMirroredGpuWrites(vaddr, data, size)) {
+		Stats::NoteRead(vaddr, size, micros(), false, true);
+		return true;
+	}
+	// The guest's bytes before the readback, to tell whether the GPU changed the ones asked for.
+	std::array<uint8_t, 256> before {};
+	const bool compare = size <= before.size() && TryReadBacking(vaddr, before.data(), size);
+	Stats::ResetPath();
+	buffers.ReadMemory(vaddr, size);
+	const auto us = micros();
+	const bool ok = TryReadBacking(vaddr, data, size);
+	Stats::NoteRead(vaddr, size, us, ok && compare && std::memcmp(before.data(), data, size) != 0,
+	                false);
+	return ok;
+}
+
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
@@ -946,6 +973,10 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
 			const Graphics::ReadbackOrigin::Scope origin(Graphics::ReadbackOrigin::Origin::Shader,
 			                                             true);
+			// KYTY_SRTGPU_STATS=1: who reads which GPU-dirty bytes, and what it costs.
+			if (Graphics::SrtReadStats::Enabled()) {
+				return TryReadBufferBackingCounted(buffers, vaddr, data, size);
+			}
 			// rb_mirror: small repeated reads take the GPU's bytes from the readback mirror.
 			if (buffers.TryReadMirroredGpuWrites(vaddr, data, size)) {
 				return true;
@@ -954,6 +985,11 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 		}
 	}
 	return TryReadBacking(vaddr, data, size);
+}
+
+bool CanCopyGpuWord(uint64_t vaddr) {
+	return g_gpu_resources != nullptr && Graphics::GuestGpu::IsGpuThread() &&
+	       GetGpuResources().GetBufferCache().CanCopyGpuWord(vaddr);
 }
 
 bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
