@@ -13921,6 +13921,55 @@ void TestSpirvRepeatedEmission() {
         "split-wave re-emission retained native-wave definitions");
 }
 
+void TestIndirectResourceMappingConstantFold() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::Spirv;
+  using namespace ShaderRecompiler::Spirv::Emitter;
+  const auto emit = [](uint32_t mapping_offset) {
+    ShaderComputeInputInfo compute{};
+    compute.threads_num[0] = compute.threads_num[1] = compute.threads_num[2] = 1u;
+    ShaderStageInputInfo input{.compute = &compute};
+    IR::Program program;
+    program.stage = ShaderType::Compute;
+    const Profile profile{};
+    EmitterState state(program, input, profile);
+    state.builder.RequireCapability(spv::CapabilityShader);
+    state.builder.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+    const auto array = state.builder.DecoratedType(
+        spv::OpTypeRuntimeArray,
+        {{spv::OpDecorate, {spv::DecorationArrayStride, 4u}}}, TypeU32(state));
+    const auto block = state.builder.DecoratedType(
+        spv::OpTypeStruct,
+        {{spv::OpMemberDecorate, {0u, spv::DecorationOffset, 0u}},
+         {spv::OpDecorate, {spv::DecorationBlock}}},
+        array);
+    state.flattened_srt_variable = state.builder.DefineGlobalVariable(
+        TypePointer(state, spv::StorageClassStorageBuffer, block),
+        spv::StorageClassStorageBuffer);
+    state.builder.AddAnnotation(spv::OpDecorate, state.flattened_srt_variable,
+                                spv::DecorationDescriptorSet, 0u);
+    state.builder.AddAnnotation(spv::OpDecorate, state.flattened_srt_variable,
+                                spv::DecorationBinding, 0u);
+    const auto main = state.builder.AllocateId();
+    state.builder.AddFunction(spv::OpFunction, TypeVoid(state), main,
+                              spv::FunctionControlMaskNone, TypeFunction(state));
+    EmitLabel(state, state.builder.AllocateId());
+    (void)EmitIndirectResourceIndex(state, ConstantU32(state, 0u), mapping_offset, 0u, 0u);
+    state.builder.AddFunction(spv::OpReturn);
+    state.builder.AddFunction(spv::OpFunctionEnd);
+    state.builder.AddEntryPoint(spv::ExecutionModelGLCompute, main, "main", {});
+    state.builder.AddExecutionMode(main, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+    return state.builder.Build();
+  };
+  constexpr uint32_t mapping = 12u;
+  const auto direct = emit(mapping);
+  Check(SpirvInstructionOpcodeCount(direct, spv::OpIAdd) == 1u,
+        "non-table indirect mapping did not fold its constant address addition");
+  const auto runtime = emit(IR::IndirectBufferRuntimeTable | mapping);
+  Check(SpirvInstructionOpcodeCount(runtime, spv::OpIAdd) == 3u,
+        "runtime-table indirect mapping lost its header displacement");
+}
+
 // A switch past one OpSwitch's 16-bit word count nests on the index's high bits; the module stays
 // valid, results keep the flat switch's default (case 0) and void switches skip out-of-range indices.
 void TestNestedIndexSwitch() {
@@ -14723,6 +14772,7 @@ int main(int argc, char** argv) {
   TestDeferredSpirvPhiPatching();
   TestCompilerStageInputOwnership();
   TestSpirvRepeatedEmission();
+  TestIndirectResourceMappingConstantFold();
   TestNestedIndexSwitch();
   TestSpirvConditionVotes();
   TestRepeatedExportsHaveOneInterface();
