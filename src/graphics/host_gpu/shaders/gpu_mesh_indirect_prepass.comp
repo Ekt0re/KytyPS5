@@ -11,7 +11,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Rec
 	uint dwords[5];
 };
 // MeshTaskParams in renderDraw.cpp.
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Params {
+// MeshIndirectJob in renderDraw.cpp: one indirect mesh packet (the task shader's parameters, then
+// where its slots go and how many records it has).
+struct Job {
 	uint64_t records;
 	uint64_t index_address;
 	uint     stride;
@@ -22,21 +24,27 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Par
 	uint     max_groups;
 	uint     max_instances;
 	uint     max_total;
+	uint64_t slots;
+	uint     count;
+	uint     pad;
 };
-// One slot per record (MeshIndirectSlotDwords in renderDraw.cpp): 0..2 the launch, 4..9 the draw
-// parameters (IR::PushData::MeshTaskPayloadDwordCount).
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Jobs {
+	Job jobs[];
+};
+// One slot per record (MeshIndirectPrepass::SlotBytes): 0..2 the launch, 4..9 the draw parameters
+// (IR::PushData::MeshTaskPayloadDwordCount).
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Slot {
 	uint dwords[12];
 };
+// One workgroup row (y) per packet of the batch, 64 records per workgroup along x.
 layout(push_constant) uniform Push {
-	Params   params;
-	uint64_t slots;
-	uint     count;
+	Jobs jobs;
 };
 
 void main() {
+	const Job params = jobs.jobs[gl_WorkGroupID.y];
 	const uint index = gl_GlobalInvocationID.x;
-	if (index >= count) {
+	if (index >= params.count) {
 		return;
 	}
 	Record   record        = Record(params.records + uint64_t(index) * params.stride);
@@ -70,7 +78,7 @@ void main() {
 	    uint64_t(groups) * instances > params.max_total) {
 		groups = 0;
 	}
-	Slot slot = Slot(slots + uint64_t(index) * 48u);
+	Slot slot = Slot(params.slots + uint64_t(index) * 48u);
 	slot.dwords[0] = groups;
 	slot.dwords[1] = groups == 0 ? 0 : instances;
 	slot.dwords[2] = 1;

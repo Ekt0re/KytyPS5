@@ -205,6 +205,7 @@ enum class Counter {
 	// KYTY_MESH_INDIRECT_GPU / toggle mesh_indirect_gpu: indirect mesh draws on AMD (no task shader).
 	MeshIndGpuDraws,   // Packets whose records a compute pass turned into mesh launches (no readback).
 	MeshIndGpuRecords, // ... records in them.
+	MeshIndGpuPasses,  // Compute passes that converted them (one per batch).
 	Count
 };
 
