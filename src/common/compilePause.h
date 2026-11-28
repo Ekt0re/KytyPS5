@@ -4,11 +4,14 @@
 #include "common/timer.h"
 
 #include <atomic>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 #if defined(_M_X64) || defined(__x86_64__)
 #if defined(_MSC_VER)
@@ -25,6 +28,9 @@
 // until the guest time they asked for has passed. The wall clock keeps running.
 // Nested and concurrent holds share one pause. KYTY_PAUSE_ON_COMPILE=0 turns it off.
 // After AnyPS5 62a241e4, 139b502c, e68fe527 (simnJS/AnyPS5, GPL-2.0).
+// The rest of this header holds the frame-stall tracker, bounded target history and draw-skip
+// decision used by KYTY_DEFER_NEW_TARGETS and KYTY_ASYNC_PIPELINES. They share no state with the
+// clock pause and stay inert at the switches' default (off) settings.
 namespace Common::CompilePause {
 
 inline bool Enabled() {
@@ -178,6 +184,75 @@ struct FrameStallTracker {
 		return stalled;
 	}
 };
+
+// History of one render target for KYTY_DEFER_NEW_TARGETS. A target is "redrawn" when it was drawn
+// at least three times in the last six frames; a gap of eight frames drops the old history.
+struct TargetDrawHistory {
+	uint64_t frame = ~uint64_t {0};
+	uint8_t  seen  = 0;
+
+	[[nodiscard]] bool Note(uint64_t frame_now) noexcept {
+		if (frame == ~uint64_t {0} || frame > frame_now) {
+			frame = frame_now;
+			seen  = 1;
+		} else {
+			const auto age = frame_now - frame;
+			seen           = age >= 8 ? 0 : static_cast<uint8_t>(seen << age);
+			frame          = frame_now;
+			seen          |= 1u;
+		}
+		return std::popcount(static_cast<unsigned>(seen & 0x3fu)) >= 3;
+	}
+};
+
+// Bounded map of target histories. Over the limit it drops in one pass every target not drawn in
+// the last eight frames, then clears if that was not enough, so the draw path never scans the map
+// for a single oldest entry.
+class TargetHistoryMap {
+public:
+	static constexpr size_t MaxTargets = 4096;
+
+	[[nodiscard]] bool Note(uint64_t address, uint64_t frame) {
+		auto&      history = m_history[address];
+		const bool redrawn = history.Note(frame);
+		if (m_history.size() > MaxTargets) {
+			std::erase_if(m_history, [frame](const auto& entry) {
+				return entry.second.frame + 8u < frame;
+			});
+			if (m_history.size() > MaxTargets) {
+				m_history.clear();
+			}
+		}
+		return redrawn;
+	}
+
+	[[nodiscard]] bool   Contains(uint64_t address) const { return m_history.contains(address); }
+	[[nodiscard]] size_t Size() const noexcept { return m_history.size(); }
+
+private:
+	std::unordered_map<uint64_t, TargetDrawHistory> m_history;
+};
+
+// The skippability decision of a draw under KYTY_ASYNC_PIPELINES and KYTY_DEFER_NEW_TARGETS.
+// Full-screen and shader-write draws are protected: they never wait less, whatever the switch
+// says. The switch only makes depth writers in mode 1 skippable; mode 2 skips them anyway.
+struct DrawSkipInputs {
+	int  async_mode    = 0;
+	bool full_screen   = false;
+	bool shader_writes = false;
+	bool depth_writes  = false;
+	bool deferrable    = false;
+};
+struct DrawSkipDecision {
+	bool skippable          = false;
+	bool deferred_by_switch = false;
+};
+
+[[nodiscard]] constexpr DrawSkipDecision DecideDrawSkip(const DrawSkipInputs& in) noexcept {
+	const bool skippable = in.async_mode != 0 && !in.full_screen && !in.shader_writes &&
+	                       (in.async_mode == 2 || !in.depth_writes || in.deferrable);
+	return {skippable, in.deferrable && in.depth_writes && in.async_mode != 2};
+}
 
 } // namespace Common::CompilePause
 
