@@ -718,6 +718,7 @@ void BufferCache::RecordPendingWrites() {
 			}
 		}
 	}
+	m_gfpc_writer    = m_writer_program;
 	m_writer_program = 0;
 	m_early_op++;
 	if (m_tick_wait && !m_hot_writers.Empty()) {
@@ -735,6 +736,13 @@ void BufferCache::RecordPendingWrites() {
 	}
 	const bool stats = SrtReadStats::Enabled();
 	if (stats && m_address_writes_pending) SrtReadStats::NoteAddressWrite();
+	if (Common::GuestFaultPcs::Enabled()) {
+		m_pending_writes.ForEach([this](uint64_t begin, uint64_t end) {
+			Common::GuestFaultPcs::NoteWriter(begin, end, m_gfpc_writer,
+			                                  m_gfpc_writer != 0 ? 'P' : 'D');
+		});
+	}
+	m_gfpc_writer = 0;
 	m_pending_writes.ForEach([this, stats](uint64_t begin, uint64_t end) {
 		if (stats) SrtReadStats::NoteWrite(begin, end);
 		MarkUnsubmittedWrite(begin, end - begin);
@@ -931,9 +939,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	// KYTY_GUEST_FAULT_PCS=1 (common/guestFaultPcs.h): the guest side learns whether its fault
 	// needed a copy-back and in which buffer. The command is synchronous, so the pointer stays valid.
 	struct GuestRb {
-		bool     readback = false;
-		uint64_t buffer   = 0;
-		uint64_t size     = 0;
+		bool                         readback = false;
+		uint64_t                     buffer   = 0;
+		uint64_t                     size     = 0;
+		Common::GuestFaultPcs::Writer writer;
 	} guest_rb;
 	GuestRb* const guest_rb_out =
 	    origin == ReadbackOrigin::Origin::Guest && Common::GuestFaultPcs::Enabled() ? &guest_rb
@@ -959,7 +968,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		bool       migrate   = false;
 		const bool gpu_modified = IsRegionGpuModified(vaddr, size);
 		if (guest_rb_out != nullptr && gpu_modified) {
-			*guest_rb_out = {true, buffer.CpuAddress(), buffer.Size()};
+			*guest_rb_out = {true, buffer.CpuAddress(), buffer.Size(),
+			                 Common::GuestFaultPcs::LookupWriter(vaddr)};
 		}
 		// Diagnostic: a read fault that keeps repeating on one page without a download is a
 		// livelock (the page stays read-protected); logged at 256, 4096, 65536, ... repeats.
@@ -1032,7 +1042,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		}
 	});
 	if (guest_rb.readback) {
-		Common::GuestFaultPcs::NoteReadback(guest_rb.buffer, guest_rb.size);
+		Common::GuestFaultPcs::NoteReadback(guest_rb.buffer, guest_rb.size, guest_rb.writer);
 	}
 }
 
@@ -2269,7 +2279,9 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size, true);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
 	dst->Fill(dst_offset, size, value);
+	Common::GuestFaultPcs::SetNextWriteTag('F');
 	RecordPendingWrites();
+	Common::GuestFaultPcs::SetNextWriteTag(0);
 	FlushIfRequested();
 }
 
@@ -2310,7 +2322,9 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	auto [dst, dst_offset] = dst_memory ? ObtainBuffer(dst_vaddr, size, true, true, dst_id)
 	                                    : std::pair {&m_gds_buffer, dst_vaddr};
 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
+	Common::GuestFaultPcs::SetNextWriteTag('C');
 	RecordPendingWrites();
+	Common::GuestFaultPcs::SetNextWriteTag(0);
 	FlushIfRequested();
 }
 
@@ -2439,6 +2453,9 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size) {
 			continue;
 		}
 		TouchBuffer(buffer);
+		if (Common::GuestFaultPcs::Enabled()) {
+			Common::GuestFaultPcs::NoteWriter(start, finish, 0, 'A');
+		}
 		m_memory_tracker.MarkRegionAsGpuModifiedUnlessCpuDirty(
 		    start, finish - start, [&](uint64_t page, uint64_t bytes) noexcept {
 			    const auto first = std::max(page, start);

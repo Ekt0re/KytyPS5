@@ -31,7 +31,75 @@ struct Site {
 	uint64_t pc       = 0;
 	uint64_t ret[2]   = {0, 0};
 	bool     write    = false;
+	bool     gpu      = false; // the fault was taken on the GPU command thread
 };
+
+inline thread_local bool t_gpu_thread = false;
+
+// GPU thread: the last GPU writer of each 16 KiB page (direct-mapped, collisions overwrite), and
+// a ring of the last large writes (over 1 MiB), so a guest readback can name what made its page
+// GPU-dirty. Tags: 'P' a dispatch (program hash), 'D' a draw or other op without a program,
+// 'F' a fill, 'C' a copy (DmaData), 'A' device-address stores found by the page scan.
+struct Writer {
+	uint64_t page    = ~0ull;
+	uint64_t program = 0;
+	char     tag     = '?';
+};
+
+struct WriterTable {
+	static constexpr uint64_t PageShift = 14;
+	static constexpr uint64_t Slots     = uint64_t {1} << 18u;
+	std::vector<Writer>       pages;
+	struct Big {
+		uint64_t begin = 0, end = 0, program = 0;
+		char     tag   = '?';
+	};
+	Big      big[64];
+	uint32_t big_next = 0;
+	char     next_tag = 0; // set around fills and copies
+};
+
+inline WriterTable g_writers {};
+
+inline void SetNextWriteTag(char tag) noexcept {
+	g_writers.next_tag = tag;
+}
+
+inline void NoteWriter(uint64_t begin, uint64_t end, uint64_t program, char tag) {
+	auto& table = g_writers;
+	if (table.next_tag != 0) {
+		tag = table.next_tag;
+	}
+	if (end - begin > (uint64_t {1} << 20u)) {
+		table.big[table.big_next++ % 64] = {begin, end, program, tag};
+		return;
+	}
+	if (table.pages.empty()) {
+		table.pages.resize(WriterTable::Slots);
+	}
+	for (uint64_t page = begin >> WriterTable::PageShift; page <= (end - 1) >> WriterTable::PageShift;
+	     page++) {
+		table.pages[page & (WriterTable::Slots - 1)] = {page, program, tag};
+	}
+}
+
+[[nodiscard]] inline Writer LookupWriter(uint64_t vaddr) {
+	auto&      table = g_writers;
+	const auto page  = vaddr >> WriterTable::PageShift;
+	if (!table.pages.empty()) {
+		const auto& slot = table.pages[page & (WriterTable::Slots - 1)];
+		if (slot.page == page) {
+			return slot;
+		}
+	}
+	for (uint32_t i = 0; i < 64; i++) {
+		const auto& big = table.big[(table.big_next - 1 - i) % 64];
+		if (vaddr >= big.begin && vaddr < big.end) {
+			return {page, big.program, static_cast<char>(big.tag | 0x20)}; // lower case: large write
+		}
+	}
+	return {};
+}
 
 struct Pending {
 	Site     site;
@@ -40,6 +108,7 @@ struct Pending {
 	uint64_t vaddr       = 0;
 	uint64_t buffer      = 0;
 	uint64_t buffer_size = 0;
+	Writer   writer;
 };
 
 inline thread_local Pending t_pending {};
@@ -48,13 +117,15 @@ inline thread_local Pending t_pending {};
 inline void Begin(const Site& site, uint64_t vaddr) noexcept {
 	t_pending          = {};
 	t_pending.site     = site;
+	t_pending.site.gpu = t_gpu_thread;
 	t_pending.active   = true;
 	t_pending.vaddr    = vaddr;
 }
 
 // Buffer cache, caller side, after its synchronous readback command ran.
-inline void NoteReadback(uint64_t buffer, uint64_t buffer_size) noexcept {
+inline void NoteReadback(uint64_t buffer, uint64_t buffer_size, const Writer& writer) noexcept {
 	if (t_pending.active) {
+		t_pending.writer      = writer;
 		t_pending.readback    = true;
 		t_pending.buffer      = buffer;
 		t_pending.buffer_size = buffer_size;
@@ -70,6 +141,7 @@ struct Entry {
 	uint64_t vaddr       = 0;
 	uint64_t buffer      = 0;
 	uint64_t buffer_size = 0;
+	Writer   writer;
 };
 
 struct Table {
@@ -98,9 +170,11 @@ inline void PrintLocked(Table& table) {
 		const auto& e = *sorted[i];
 		std::printf("[gfpc] pc=0x%" PRIx64 " r1=0x%" PRIx64 " r2=0x%" PRIx64 " %s faults=%" PRIu64
 		            " readbacks=%" PRIu64 " rb_us=%" PRIu64 " us=%" PRIu64 " vaddr=0x%" PRIx64
-		            " buf=0x%" PRIx64 "+0x%" PRIx64 "\n",
-		            e.site.pc, e.site.ret[0], e.site.ret[1], e.site.write ? "W" : "R", e.faults,
-		            e.readbacks, e.rb_us, e.us, e.vaddr, e.buffer, e.buffer_size);
+		            " buf=0x%" PRIx64 "+0x%" PRIx64 " w=%c:%016" PRIx64 "\n",
+		            e.site.pc, e.site.ret[0], e.site.ret[1],
+		            e.site.gpu ? (e.site.write ? "GW" : "GR") : (e.site.write ? "W" : "R"), e.faults,
+		            e.readbacks, e.rb_us, e.us, e.vaddr, e.buffer, e.buffer_size, e.writer.tag,
+		            e.writer.program);
 	}
 	// Faults that waited without a copy-back (zero-copy fences, chunk fences, write-backs).
 	std::sort(sorted.begin(), sorted.end(), [](const Entry* a, const Entry* b) {
@@ -111,7 +185,8 @@ inline void PrintLocked(Table& table) {
 		const auto& e = *sorted[i];
 		std::printf("[gfpc-norb] pc=0x%" PRIx64 " r1=0x%" PRIx64 " r2=0x%" PRIx64
 		            " %s faults=%" PRIu64 " norb_us=%" PRIu64 "\n",
-		            e.site.pc, e.site.ret[0], e.site.ret[1], e.site.write ? "W" : "R",
+		            e.site.pc, e.site.ret[0], e.site.ret[1],
+		            e.site.gpu ? (e.site.write ? "GW" : "GR") : (e.site.write ? "W" : "R"),
 		            e.faults - e.readbacks, e.us - e.rb_us);
 	}
 	std::fflush(stdout);
@@ -125,7 +200,7 @@ inline void End(uint64_t elapsed_us) {
 	const auto pending = t_pending;
 	t_pending.active   = false;
 	const uint64_t key = pending.site.pc * 0x9E3779B97F4A7C15ull ^ pending.site.ret[0] * 31u ^
-	                     (pending.site.write ? 1u : 0u);
+	                     (pending.site.write ? 1u : 0u) ^ (pending.site.gpu ? 2u : 0u);
 	auto&           table = g_table;
 	std::lock_guard lock(table.mutex);
 	auto&           entry = table.entries[key];
@@ -140,6 +215,7 @@ inline void End(uint64_t elapsed_us) {
 		entry.vaddr       = pending.vaddr;
 		entry.buffer      = pending.buffer;
 		entry.buffer_size = pending.buffer_size;
+		entry.writer      = pending.writer;
 		table.readbacks++;
 		table.rb_us += elapsed_us;
 	}

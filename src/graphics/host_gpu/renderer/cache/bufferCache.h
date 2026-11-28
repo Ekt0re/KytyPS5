@@ -394,7 +394,7 @@ private:
 	void                    LearnProducer(uint64_t begin, uint64_t end, bool device_address);
 	void                    CommitEarlyProducer();
 	bool                    m_early_env = false, m_early_on = false, m_early_flush = false;
-	uint64_t                m_writer_program = 0, m_address_writer = 0, m_early_tick = 0, m_early_op = 0;
+	uint64_t                m_writer_program = 0, m_gfpc_writer = 0, m_address_writer = 0, m_early_tick = 0, m_early_op = 0;
 	uint64_t                m_early_near = 0;
 	std::vector<EarlyWrite> m_early_writes;
 	// (producer program, readback count when it last made a readback flush): submitted early

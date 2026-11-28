@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
 
+#include "common/guestFaultPcs.h"
 #include "common/assert.h"
 #include "common/compilePause.h"
 #include "common/debugCounters.h"
@@ -606,6 +607,7 @@ void GuestGpu::ThreadRun(void* data) {
 	Common::FaultReport::SetThreadTag("render", "gpu-render");
 	Common::FaultReport::RegisterThreadStack();
 	Common::PerfSummary::RegisterGpuThread();
+	Common::GuestFaultPcs::t_gpu_thread = true;
 	g_gpu_state = gpu;
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
