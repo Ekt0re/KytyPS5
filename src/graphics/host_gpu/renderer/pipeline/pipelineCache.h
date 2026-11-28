@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/assert.h"
+#include "common/boundedUseLedger.h"
 #include "common/common.h"
 #include "common/compilePause.h"
 #include "common/file.h"
@@ -566,9 +567,9 @@ private:
 		char                    file[128]   {};
 		int                     line        = 0;
 	};
-	static constexpr size_t MaxKeepGoingFailures = 64;
-	std::array<KeepGoingFailure, MaxKeepGoingFailures> m_keep_going_failures {};
-	size_t                                             m_keep_going_failure_count = 0;
+	using KeepGoingLedger = Common::BoundedUseLedger<KeepGoingFailure, 64>;
+	static constexpr size_t MaxKeepGoingFailures = KeepGoingLedger::Capacity;
+	KeepGoingLedger m_keep_going_ledger;
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;

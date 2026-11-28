@@ -842,56 +842,47 @@ uint8_t CaptureBacktrace(std::array<uint64_t, N>& frames) {
 } // namespace
 
 void PipelineCache::NoteKeepGoingUse(uint64_t hash) {
-	for (size_t i = 0; i < m_keep_going_failure_count; ++i) {
-		auto& failure = m_keep_going_failures[i];
-		if (failure.hash != hash) continue;
-		// Powers of two only: enough to rank skipped shaders without flooding the log.
-		++failure.count;
-		if ((failure.count & (failure.count - 1u)) == 0u) {
-			PipelineCacheLog("KYTY_KEEP_GOING shader=0x{:016x} uses={}", hash, failure.count);
-		}
-		return;
+	const auto uses = m_keep_going_ledger.NoteUse(hash);
+	// Powers of two only: enough to rank skipped shaders without flooding the log.
+	if (uses != 0 && (uses & (uses - 1u)) == 0u) {
+		PipelineCacheLog("KYTY_KEEP_GOING shader=0x{:016x} uses={}", hash, uses);
 	}
 }
 
 void PipelineCache::RecordKeepGoingFailure(uint64_t hash, ShaderType stage, std::string_view reason,
                                            const char* file, int line) {
-	for (size_t i = 0; i < m_keep_going_failure_count; ++i) {
-		if (m_keep_going_failures[i].hash == hash) {
-			NoteKeepGoingUse(hash);
-			return;
-		}
+	if (m_keep_going_ledger.Find(hash) != nullptr) {
+		NoteKeepGoingUse(hash);
+		return;
 	}
 
-	if (m_keep_going_failure_count >= MaxKeepGoingFailures) {
+	auto* failure = m_keep_going_ledger.Add(hash);
+	if (failure == nullptr) {
 		PipelineCacheLog("KYTY_KEEP_GOING shader=0x{:016x} stage={} dropped (ledger full)",
 		                 hash, ShaderRecompiler::StageName(stage));
 		return;
 	}
 
-	auto& failure = m_keep_going_failures[m_keep_going_failure_count++];
-	failure       = {};
-	failure.hash  = hash;
-	failure.stage = stage;
-	failure.count = 1;
-	failure.line  = line;
-	failure.frame_count = CaptureBacktrace(failure.frames);
-	const auto reason_size = std::min(reason.size(), sizeof(failure.reason) - 1);
-	std::memcpy(failure.reason, reason.data(), reason_size);
-	failure.reason[reason_size] = 0;
+	failure->stage = stage;
+	failure->count = 1;
+	failure->line  = line;
+	failure->frame_count = CaptureBacktrace(failure->frames);
+	const auto reason_size = std::min(reason.size(), sizeof(failure->reason) - 1);
+	std::memcpy(failure->reason, reason.data(), reason_size);
+	failure->reason[reason_size] = 0;
 	if (file != nullptr) {
-		const auto file_len = std::min(std::strlen(file), sizeof(failure.file) - 1);
-		std::memcpy(failure.file, file, file_len);
-		failure.file[file_len] = 0;
+		const auto file_len = std::min(std::strlen(file), sizeof(failure->file) - 1);
+		std::memcpy(failure->file, file, file_len);
+		failure->file[file_len] = 0;
 	}
 
 	PipelineCacheLog("KYTY_KEEP_GOING shader=0x{:016x} stage={} at {}:{}: {}", hash,
-	                 ShaderRecompiler::StageName(stage), failure.file, failure.line,
-	                 failure.reason);
-	if (failure.frame_count != 0) {
+	                 ShaderRecompiler::StageName(stage), failure->file, failure->line,
+	                 failure->reason);
+	if (failure->frame_count != 0) {
 		std::string frames;
-		for (uint8_t i = 0; i < failure.frame_count; ++i) {
-			frames += fmt::format(" 0x{:016x}", failure.frames[i]);
+		for (uint8_t i = 0; i < failure->frame_count; ++i) {
+			frames += fmt::format(" 0x{:016x}", failure->frames[i]);
 		}
 		PipelineCacheLog("KYTY_KEEP_GOING shader=0x{:016x} backtrace{}", hash, frames);
 	}
