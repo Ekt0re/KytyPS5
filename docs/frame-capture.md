@@ -54,6 +54,29 @@ image, `diff.png` (differing pixels in red) to `--replay-out` (default: the capt
 `KYTY_REPLAY_DEBUG`, `KYTY_REPLAY_WATCH=<addr>`, `KYTY_REPLAY_MEM_LOG`, `KYTY_REPLAY_WAIT_MS` and
 `KYTY_REPLAY_SHMEM_GUARD_MB` help when a replay goes wrong; see `frameCapture.cpp`.
 
+## CPU-only replay
+
+`KYTY_REPLAY_CPU_ONLY=1 kyty_emulator --replay <capture> --replay-repeat <n>` replays the capture
+through the whole GPU command thread (PM4, register state, resource walks, cache lookups,
+descriptors, barriers, command recording) without running anything on the GPU: queue submissions
+keep their semaphores and fences but carry no command buffers, nothing is presented and the window
+is never shown. It measures the command thread's CPU work on fixed frames and cannot hang the GPU.
+
+- GPU results do not exist: readbacks leave guest memory as the capture recorded it, occlusion
+  queries read zero, and a queue that polls bytes only GPU work would write is let go when the
+  command thread stalls (the recorded run had passed that packet). A watchdog lifts all packet
+  limits if nothing moves for 2 s and logs it.
+- Per pass and per frame (flip to flip), out.txt has `[cpu-replay]` lines and replay.json a `cpu`
+  object: command-thread CPU time, the same without the replay's own memory writes (`work`),
+  user-mode instructions (Linux perf counters), draws and dispatches, cache and pipeline counters,
+  and exclusive time per phase (`KYTY_CPU_PHASES=0` turns the phase timers off). `cpu_steady` has
+  median, stdev and coefficient of variation over passes 2..n.
+- `KYTY_REPLAY_ARMS="a=1|a=0"` (with `KYTY_TOGGLE_FILE`) compares runtime-toggle sets in one
+  replay: one warm-up pass per arm, then ABBA; `cpu_arms` holds each arm against A with a 95%
+  interval.
+- `KYTY_REPLAY_RESTORE_DIRTY=1` (Linux) also restores, between passes, the chunks the pass wrote
+  outside the recorded memory, found by soft-dirty bits.
+
 ## Shaders of a capture
 
 ```
