@@ -48,6 +48,7 @@ namespace Libs::Graphics {
 struct GraphicContext;
 struct ShaderParams;
 class CommandBuffer;
+class HeapRows;
 
 namespace ShaderRecompiler {
 struct CompileOptions;
@@ -331,7 +332,7 @@ public:
 	              const std::filesystem::path& shader_store = {},
 	              ShaderRecompiler::IR::MemoryChangeSource* memory_changes = nullptr);
 	~PipelineCache();
-	void SetHeapRows(ShaderRecompiler::IR::HeapRowSource* rows) { m_heap_rows = rows; }
+	void SetHeapRows(HeapRows* rows);
 	KYTY_CLASS_NO_COPY(PipelineCache);
 	// Finishes the queued writes and stops the store thread, then writes the driver cache if it
 	// changed.

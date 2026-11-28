@@ -206,6 +206,14 @@ enum class Counter {
 	MeshIndGpuDraws,   // Packets whose records a compute pass turned into mesh launches (no readback).
 	MeshIndGpuRecords, // ... records in them.
 	MeshIndGpuPasses,  // Compute passes that converted them (one per batch).
+	LaMissHeap,     // Lookahead lookups whose resolution assumed image-heap views or heap rows that differ now.
+	LaMissPending,  // ... with no resolution yet but a job of the same inputs still queued (cancelled).
+	LaMissInputs,   // ... with no resolution while the program had recent jobs of other inputs.
+	LaWaits,        // ... that waited for a helper resolving the same inputs.
+	LaWaitUs,       // Microseconds the command thread waited for helpers.
+	LaCancelled,    // Queued jobs the helpers skipped because the command thread had passed them.
+	LaUnpublished,  // Lookups of programs not walked ahead (call sources excluded).
+	LaHeapUses,     // Resolutions used that replayed image-heap or heap-row acquisitions.
 	Count
 };
 
