@@ -1679,8 +1679,9 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			}
 			const auto& operand = reads[slot];
 			if (operand.kind == Kind::Node && m_nodes[operand.value].branch != 0) {
-				// Left unknown by the guard: the GPU copies this word after the upload.
-				Xbyak::Label skip;
+				// Left unknown by the guard: the GPU copies this word after the upload. (Out-of-line
+				// stubs keep a pointer to the label, so it lives as long as the other exits.)
+				auto& skip = exits.emplace_back();
 				Fetch(operand, skip);
 				c.mov(c.dword[c.rsi + offset * sizeof(uint32_t)], c.eax);
 				c.L(skip);
