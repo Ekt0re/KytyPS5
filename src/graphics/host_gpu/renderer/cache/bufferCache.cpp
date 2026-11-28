@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/heldRange.h"
 
 #include "common/guestFaultPcs.h"
+#include "common/labelGuard.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -744,6 +745,7 @@ void BufferCache::RecordPendingWrites() {
 	}
 	m_gfpc_writer = 0;
 	m_pending_writes.ForEach([this, stats](uint64_t begin, uint64_t end) {
+		Common::LabelGuard::NoteGpuWrite(begin, end);
 		if (stats) SrtReadStats::NoteWrite(begin, end);
 		MarkUnsubmittedWrite(begin, end - begin);
 		// Upstream now records the writer tick here too: remember the same write for the
@@ -2456,6 +2458,7 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size) {
 		if (Common::GuestFaultPcs::Enabled()) {
 			Common::GuestFaultPcs::NoteWriter(start, finish, 0, 'A');
 		}
+		Common::LabelGuard::NoteGpuWrite(start, finish);
 		m_memory_tracker.MarkRegionAsGpuModifiedUnlessCpuDirty(
 		    start, finish - start, [&](uint64_t page, uint64_t bytes) noexcept {
 			    const auto first = std::max(page, start);

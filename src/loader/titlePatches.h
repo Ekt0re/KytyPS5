@@ -1,6 +1,8 @@
 #ifndef KYTY_LOADER_TITLE_PATCHES_H_
 #define KYTY_LOADER_TITLE_PATCHES_H_
 
+#include <cstdint>
+
 namespace Loader {
 
 struct Program;
@@ -13,6 +15,15 @@ struct Program;
 namespace TitlePatches {
 
 void Apply(Program* main_program);
+
+// LABEL_LOADS (GTA VI 01.002.001): a read fault of one of the game's timeline-label polls
+// (0x255cc0) on its label array is served from the guest backing: the labels themselves are
+// written only by the CPU and by ReleaseMem, which stores them to the backing when other bytes of
+// the page are GPU-written. Returns true when the load was completed (RAX set, RIP advanced).
+// Verify mode (KYTY_GAME_PATCH_LABEL_LOADS=verify) serves nothing: it notes the backing's value,
+// and VerifyLabelLoad compares it with the bytes after the usual fault handling.
+[[nodiscard]] bool TryServeLabelLoad(uint64_t pc, uint64_t fault_vaddr, void* native_context);
+void               VerifyLabelLoad(uint64_t fault_vaddr);
 
 } // namespace TitlePatches
 

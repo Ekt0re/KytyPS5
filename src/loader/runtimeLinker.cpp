@@ -966,6 +966,13 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Execute: access = GpuAccess::Execute; break;
 			case CoreAccess::Unknown: return false;
 		}
+		// Title patch LABEL_LOADS (titlePatches.h): a GTA VI timeline-label poll on a GPU-dirty
+		// page reads the label from the backing instead of waiting for a copy-back.
+		if (access == GpuAccess::Read &&
+		    TitlePatches::TryServeLabelLoad(info->exception_address, info->access_violation_vaddr,
+		                                    info->native_context)) {
+			return true;
+		}
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
 			// The backing serves an SRT walker load, so false sharing with GPU-written bytes
@@ -996,6 +1003,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			EndGuestFaultPcs();
+			TitlePatches::VerifyLabelLoad(info->access_violation_vaddr);
 			return true;
 		}
 		EndGuestFaultPcs();
