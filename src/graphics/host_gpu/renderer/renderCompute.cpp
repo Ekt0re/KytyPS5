@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
@@ -1585,6 +1586,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::Dispatches);
+	SrtReadStats::SetWriter(program.shader_hash);
+	m_context.GetBufferCache().SetCurrentWriter(program.shader_hash);
 	m_context.GetBufferCache().RecordPendingWrites();
 
 	// The legacy path still orders read-only dispatches before later writers. The tracker keeps
@@ -1837,6 +1840,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::Dispatches);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::IndirectDispatches);
+	SrtReadStats::SetWriter(program.shader_hash);
+	m_context.GetBufferCache().SetCurrentWriter(program.shader_hash);
 	m_context.GetBufferCache().RecordPendingWrites();
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader, true,
 	                    barrier_options);

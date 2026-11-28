@@ -2,6 +2,8 @@
 #include "common/perfSummary.h"
 #include "common/shaderCompileStatus.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/cache/srtReadStats.h"
+#include "graphics/host_gpu/renderer/pipeline/srtGpuForward.h"
 #include "graphics/host_gpu/renderer/pipeline/materializationMemo.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineBinaryStore.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
@@ -150,6 +152,7 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
 	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
+	const SrtReadStats::SiteScope site(SrtReadStats::Site::Table);
 	return !values.empty() &&
 	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
 }
@@ -202,7 +205,59 @@ static bool GuardedWalkerLoad(uint64_t address, uint32_t& value) {
 	if (ShaderRecompiler::IR::SrtSpeculativeThread()) {
 		return Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value));
 	}
+	if (SrtReadStats::Enabled()) {
+		const SrtReadStats::SiteScope site(SrtReadStats::Site::Walker);
+		SrtReadStats::ResetPath();
+		const bool ok = Libs::LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
+		if (ok && SrtReadStats::LastPath() != SrtReadStats::Path::None) {
+			SrtReadStats::NoteWalkerValue(value);
+		}
+		return ok;
+	}
 	return Libs::LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
+}
+
+// A walker load whose value only fills a flattened-SRT word (SrtWalker's forwarded load). With
+// SRT GPU forwarding active for the walk and the GPU's copy of the dword newest, the word is left
+// to a GPU copy after the upload instead of reading it back; otherwise it is served as above.
+static bool ForwardedWalkerLoad(uint64_t address, uint32_t flat_offset, uint32_t& value) {
+	using SrtGpuForward::Mode;
+	const auto mode = SrtGpuForward::Active();
+	if (mode == Mode::Off || !SrtGpuForward::ForwardAllowed() || ShaderRecompiler::IR::SrtSpeculativeThread() ||
+	    !Libs::LibKernel::Memory::HasGpuDirtyBytes(address, sizeof(value)) ||
+	    !Libs::LibKernel::Memory::CanCopyGpuWord(address)) {
+		return GuardedWalkerLoad(address, value);
+	}
+	if (mode == Mode::Verify) {
+		// The walk uses the bytes read back; the GPU copy is only compared with them.
+		if (!GuardedWalkerLoad(address, value)) return false;
+		SrtGpuForward::Defer(flat_offset, address, value);
+		return true;
+	}
+	// The word is overwritten on the GPU; the walk keeps the backing's (stale) bytes meanwhile.
+	value = 0;
+	(void)Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value));
+	SrtGpuForward::Defer(flat_offset, address, 0);
+	return true;
+}
+
+// A walker load only branch conditions use (SrtWalker's branch load): with branch union active for
+// the walk and its readback about to flush, it is left unknown and its flattened-SRT words are
+// copied on the GPU; otherwise it is served as above.
+static bool BranchWalkerLoad(uint64_t address, const std::vector<uint32_t>& flat_words, uint32_t& value,
+                             bool& unknown) {
+	unknown = false;
+	if (!SrtGpuForward::BranchActive() || ShaderRecompiler::IR::SrtSpeculativeThread() ||
+	    SrtGpuForward::Active() == SrtGpuForward::Mode::Off ||
+	    !Libs::LibKernel::Memory::WouldFlushRead(address, sizeof(value)) ||
+	    (!flat_words.empty() && !Libs::LibKernel::Memory::CanCopyGpuWord(address))) {
+		return GuardedWalkerLoad(address, value);
+	}
+	for (const auto word: flat_words) SrtGpuForward::Defer(word, address, 0);
+	SrtGpuForward::NoteBranchUnknown();
+	SrtGpuForward::Add(SrtGpuForward::Counter::UnionUnknowns);
+	unknown = true;
+	return true;
 }
 
 // What lookahead reads and checks through: the backing store (as the walks here read it when the
@@ -232,6 +287,8 @@ static void UpdateWalkerGuard() {
 	static const SrtWalkerGuardMode env_mode = [] {
 		ShaderRecompiler::IR::SetSrtWalkerGuard(ReadWatchFilter::g_counts, ReadWatchFilter::SlotCount,
 		                                        GuardedWalkerLoad);
+		ShaderRecompiler::IR::SetSrtWalkerForwardedLoad(ForwardedWalkerLoad);
+		ShaderRecompiler::IR::SetSrtWalkerBranchLoad(BranchWalkerLoad);
 		ShaderRecompiler::IR::SetSrtWalkerGuardCounting(report);
 		const auto mode = env == nullptr || env[0] == 0 ? SrtWalkerGuardMode::On
 		                  : env[0] == '0'               ? SrtWalkerGuardMode::Off
@@ -425,6 +482,115 @@ bool PipelineCache::Program::Materialize(const ShaderRecompiler::IR::SrtRuntime&
                                          Lookahead* lookahead) {
 	using Common::PerfSummary::Add;
 	using Common::PerfSummary::Counter;
+	resources.gpu_forward.clear();
+	resources.gpu_forward_expected.clear();
+	resources.branch_union = false;
+	const auto forward_mode = SrtGpuForward::Refresh();
+	const auto branch_mode  = SrtGpuForward::BranchRefresh();
+	if (forward_mode != SrtGpuForward::Mode::Off || branch_mode != SrtGpuForward::Mode::Off) {
+		// Compute only, and not where host code reads flattened-SRT words (global bases, TLAS
+		// headers): those words must hold the real bytes when the host reads them.
+		const auto& info = resource_plan.info;
+		if (resource_plan.stage == ShaderType::Compute &&
+		    !resource_plan.srt_reads.empty() && info.address_bases.empty() &&
+		    info.ray_query_tlases.empty() && !info.bvh) {
+			const SrtReadStats::ProgramScope program(resource_plan.shader_hash);
+			using SrtGpuForward::Counter;
+			struct BranchScope {
+				explicit BranchScope(bool active) { SrtGpuForward::SetBranchActive(active); }
+				~BranchScope() { SrtGpuForward::SetBranchActive(false); }
+				BranchScope(const BranchScope&)            = delete;
+				BranchScope& operator=(const BranchScope&) = delete;
+			};
+			bool done = false;
+			if (branch_mode == SrtGpuForward::Mode::Verify) {
+				// The union walk first, then the plain walk whose results are used: every resource the
+				// plain walk binds must be bound identically by the union walk.
+				ShaderRecompiler::IR::ResourceSnapshot union_resources;
+				bool                                   union_done = false, union_used = false;
+				{
+					SrtGpuForward::Scope scope(SrtGpuForward::Mode::On, forward_mode == SrtGpuForward::Mode::On);
+					BranchScope          branch(true);
+					union_done = MaterializeHere(runtime, memory_changes);
+					union_used = SrtGpuForward::TakeBranchUnknown();
+					if (union_done && union_used) union_resources = resources;
+				}
+				{
+					SrtGpuForward::Scope scope(forward_mode == SrtGpuForward::Mode::Verify ? forward_mode
+					                                                                       : SrtGpuForward::Mode::Off);
+					done = MaterializeHere(runtime, memory_changes);
+					if (done) scope.Take(resources.gpu_forward, resources.gpu_forward_expected);
+				}
+				if (union_used && union_done && done) {
+					const auto covers = [](const std::vector<ShaderRecompiler::IR::DescriptorValue>& plain,
+					                       const std::vector<ShaderRecompiler::IR::DescriptorValue>& joined) {
+						if (plain.size() != joined.size()) return false;
+						for (size_t i = 0; i < plain.size(); ++i) {
+							const bool active = std::ranges::any_of(plain[i].dwords, [](uint32_t w) { return w != 0; });
+							if (active && !(plain[i] == joined[i])) return false;
+						}
+						return true;
+					};
+					SrtGpuForward::Add(Counter::UnionVerified);
+					if (!covers(resources.buffers, union_resources.buffers) ||
+					    !covers(resources.images, union_resources.images) ||
+					    !covers(resources.samplers, union_resources.samplers)) {
+						SrtGpuForward::Add(Counter::UnionMismatches);
+						static uint32_t logged = 0;
+						if (logged++ < 16) {
+							std::fprintf(stderr, "[srtgpu-union] VERIFY MISMATCH shader %016" PRIx64 "\n",
+							             resource_plan.shader_hash);
+						}
+					}
+				} else if (union_used && !union_done) {
+					SrtGpuForward::Add(Counter::UnionFallbacks);
+				}
+			} else {
+				const bool branch = branch_mode == SrtGpuForward::Mode::On;
+				{
+					SrtGpuForward::Scope scope(forward_mode != SrtGpuForward::Mode::Off ? forward_mode
+					                                                                    : SrtGpuForward::Mode::On,
+					                           forward_mode != SrtGpuForward::Mode::Off);
+					BranchScope          branch_scope(branch);
+					// Without forwarding on, only the branch loads' own words are deferred.
+					done = MaterializeHere(runtime, memory_changes);
+					const bool used = SrtGpuForward::TakeBranchUnknown();
+					if (done) {
+						scope.Take(resources.gpu_forward, resources.gpu_forward_expected);
+						resources.branch_union = used;
+						if (used) SrtGpuForward::Add(Counter::UnionWalks);
+					} else if (used) {
+						SrtGpuForward::Add(Counter::UnionFallbacks);
+					}
+					if (!done && used) {
+						resources.gpu_forward.clear();
+						resources.gpu_forward_expected.clear();
+					}
+				}
+				if (!done && branch) {
+					// The union walk failed: walk plainly (with forwarding as configured).
+					SrtGpuForward::Scope scope(forward_mode);
+					done = MaterializeHere(runtime, memory_changes);
+					if (done && forward_mode != SrtGpuForward::Mode::Off) {
+						scope.Take(resources.gpu_forward, resources.gpu_forward_expected);
+					}
+				}
+			}
+			SrtGpuForward::Add(SrtGpuForward::Counter::Walks);
+			if (!resources.gpu_forward.empty()) {
+				SrtGpuForward::Add(SrtGpuForward::Counter::WalksDeferred);
+				SrtGpuForward::Add(SrtGpuForward::Counter::Deferred, resources.gpu_forward.size());
+			}
+			if (SrtReadStats::Enabled()) SrtReadStats::NoteWalkValues(resources.flattened_srt);
+			return done;
+		}
+	}
+	if (SrtReadStats::Enabled()) {
+		const SrtReadStats::ProgramScope program(resource_plan.shader_hash);
+		const bool done = MaterializeHere(runtime, memory_changes);
+		SrtReadStats::NoteWalkValues(resources.flattened_srt);
+		return done;
+	}
 	if (lookahead == nullptr || !this->lookahead || !lookahead->Active()) {
 		return MaterializeHere(runtime, memory_changes);
 	}

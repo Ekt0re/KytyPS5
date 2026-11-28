@@ -184,6 +184,12 @@ bool                   HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
 // A buffer readback is needed only for GPU-written bytes in the requested range.
 void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);
+// GPU thread: whether a GPU copy of the guest dword at vaddr takes its newest bytes from the
+// buffer cache (SRT GPU forwarding).
+bool                   CanCopyGpuWord(uint64_t vaddr);
+// GPU thread: whether a readback of these GPU-dirty bytes would flush and wait for the open
+// command buffer.
+bool                   WouldFlushRead(uint64_t vaddr, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
 // Stops at the first hole, or with span_holes at the end of the last committed range.

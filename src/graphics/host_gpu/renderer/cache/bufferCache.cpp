@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 
 #include "graphics/host_gpu/renderer/bdaGuard.h"
 #include "graphics/host_gpu/renderer/cache/chunkStats.h"
@@ -438,6 +439,11 @@ void BufferCache::DownloadParts(std::vector<DownloadPart>& parts, uint64_t total
 		if (!detached) {
 			const bool device_address =
 			    !unsubmitted && (m_address_writes_pending || m_address_write_tick == tick);
+			SrtReadStats::NoteFlushReason(unsubmitted, device_address);
+			m_early_readbacks++;
+			if (m_early_on && (unsubmitted || device_address)) {
+				LearnProducer(begin, end, device_address);
+			}
 			if (unsubmitted || device_address) {
 				m_hot_writers.NoteWait(begin, end, device_address, true, TRACKER_PAGE_SIZE);
 				Common::PerfSummary::Add(Common::PerfSummary::Counter::RbHotNotes);
@@ -475,6 +481,11 @@ void BufferCache::DownloadParts(std::vector<DownloadPart>& parts, uint64_t total
 		return {Counter::RbPathFlush, Counter::RbPathFlushWaitUs, Counter::RbPathFlushTotalUs};
 	}();
 	Common::PerfSummary::Add(counters.count);
+	SrtReadStats::NotePath(path == ReadbackBatch::ReadbackPath::CopyQueue ? SrtReadStats::Path::CopyQueue
+	                       : path == ReadbackBatch::ReadbackPath::Fused   ? SrtReadStats::Path::Fused
+	                       : path == ReadbackBatch::ReadbackPath::Detached
+	                           ? SrtReadStats::Path::Detached
+	                           : SrtReadStats::Path::Flush);
 	ScopedMicros path_total_timer(counters.total);
 	const auto   origin = CountersOf(ReadbackOrigin::Current());
 	Common::PerfSummary::Add(origin.waits);
@@ -569,6 +580,7 @@ void BufferCache::DownloadParts(std::vector<DownloadPart>& parts, uint64_t total
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);
 	}
+	CommitEarlyProducer();
 	ScopedMicros copy_timer(Counter::RbCopyUs);
 	publish();
 }
@@ -601,8 +613,112 @@ void BufferCache::MarkUnsubmittedWrite(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+void BufferCache::RefreshEarlySubmit() {
+	if (!m_early_env) {
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now >= m_early_next) {
+		m_early_next = now + std::chrono::milliseconds(250);
+		const int toggle = Common::RuntimeToggles::Find("srt_early_submit");
+		m_early_on       = toggle < 0 ? true : toggle == 1;
+	}
+	if (now >= m_early_report) {
+		m_early_report = now + std::chrono::seconds(10);
+		std::fprintf(stderr,
+		             "[srtgpu-early] on=%d programs=%zu early_submits=%" PRIu64 " learned=%" PRIu64
+		             " producer_unknown=%" PRIu64 " producer_near=%" PRIu64 "\n",
+		             m_early_on ? 1 : 0, m_early_programs.size(), m_early_flushes, m_early_learned,
+		             m_early_unknown, m_early_near);
+		m_early_flushes = m_early_learned = m_early_unknown = m_early_near = 0;
+	}
+}
+
+void BufferCache::LearnProducer(uint64_t begin, uint64_t end, bool device_address) {
+	uint64_t producer = 0;
+	uint32_t ordinal  = 0;
+	if (device_address) {
+		producer = m_address_writer;
+	} else if (m_early_tick == m_scheduler.CurrentTick()) {
+		for (auto it = m_early_writes.rbegin(); it != m_early_writes.rend(); ++it) {
+			if (it->begin < end && begin < it->end) {
+				// A producer right before its reader gains nothing from an early submit.
+				if (m_early_op - it->op < 4) {
+					m_early_near++;
+					return;
+				}
+				producer = it->program;
+				ordinal  = it->ordinal;
+				break;
+			}
+		}
+	}
+	if (producer == 0) {
+		m_early_unknown++;
+		return;
+	}
+	// Learned only if the wait that follows costs more than 1 ms (CommitEarlyProducer).
+	m_early_candidate       = {producer, m_early_readbacks, ordinal};
+	m_early_candidate_start = std::chrono::steady_clock::now();
+}
+
+void BufferCache::CommitEarlyProducer() {
+	if (m_early_candidate.program == 0) {
+		return;
+	}
+	const auto candidate = std::exchange(m_early_candidate, {});
+	if (std::chrono::steady_clock::now() - m_early_candidate_start < std::chrono::milliseconds(1)) {
+		return;
+	}
+	m_early_learned++;
+	for (auto& entry: m_early_programs) {
+		if (entry.program == candidate.program) {
+			entry = candidate;
+			return;
+		}
+	}
+	if (m_early_programs.size() >= 16) {
+		m_early_programs.erase(std::ranges::min_element(m_early_programs, {}, &EarlyProducer::last));
+	}
+	m_early_programs.push_back(candidate);
+}
+
 void BufferCache::RecordPendingWrites() {
 	RefreshReadbackWaitToggles();
+	RefreshEarlySubmit();
+	if (m_early_on) {
+		const auto tick = m_scheduler.CurrentTick();
+		if (m_early_tick != tick) {
+			m_early_writes.clear();
+			m_early_tick = tick;
+		}
+		if (m_address_writes_pending) {
+			m_address_writer = m_writer_program;
+		}
+		const int frame = m_scheduler.Context().GetGpu().GetFrameNum();
+		if (frame != m_early_frame) {
+			m_early_frame = frame;
+			m_early_counts.clear();
+		}
+		const uint32_t ordinal = m_writer_program != 0 ? ++m_early_counts[m_writer_program] : 0u;
+		if (m_writer_program != 0 && m_early_writes.size() < 65536) {
+			m_pending_writes.ForEach([this, ordinal](uint64_t begin, uint64_t end) {
+				m_early_writes.push_back({begin, end, m_writer_program, m_early_op, ordinal});
+			});
+		}
+		if (m_writer_program != 0) {
+			// Once per frame per producer: after the dispatch whose writes stalled a reader before.
+			for (const auto& entry: m_early_programs) {
+				if (entry.program == m_writer_program && entry.ordinal == ordinal &&
+				    m_early_readbacks - entry.last < 512) {
+					m_early_flush = true;
+					break;
+				}
+			}
+		}
+	}
+	m_writer_program = 0;
+	m_early_op++;
 	if (m_tick_wait && !m_hot_writers.Empty()) {
 		bool hot = m_address_writes_pending && m_hot_writers.DeviceAddressHot();
 		m_pending_writes.ForEach([&](uint64_t begin, uint64_t end) {
@@ -616,13 +732,17 @@ void BufferCache::RecordPendingWrites() {
 	if (m_mirror_on && m_address_writes_pending && m_mirror_index.RecentlyHit()) {
 		m_flush_throttle.Request();
 	}
-	m_pending_writes.ForEach([this](uint64_t begin, uint64_t end) {
+	const bool stats = SrtReadStats::Enabled();
+	if (stats && m_address_writes_pending) SrtReadStats::NoteAddressWrite();
+	m_pending_writes.ForEach([this, stats](uint64_t begin, uint64_t end) {
+		if (stats) SrtReadStats::NoteWrite(begin, end);
 		MarkUnsubmittedWrite(begin, end - begin);
 		// Upstream now records the writer tick here too: remember the same write for the
 		// opt-in piggyback ring so a later batch can consider it.
 		NoteRecentWrite(begin, end - begin);
 	});
 	m_pending_writes.Clear();
+	if (stats) SrtReadStats::NoteOpEnd();
 	if (m_address_writes_pending) {
 		m_address_writes_pending = false;
 		m_address_write_tick     = m_scheduler.CurrentTick();
@@ -682,6 +802,10 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	// toggle file has those lines.
 	if (const char* value = std::getenv("KYTY_RB_TICK_WAIT"); value != nullptr) {
 		m_tick_wait_env = value[0] != '0';
+	}
+	if (const char* value = std::getenv("KYTY_SRT_EARLY_SUBMIT"); value != nullptr) {
+		m_early_env = value[0] == '1';
+		m_early_on  = m_early_env;
 	}
 	if (const char* value = std::getenv("KYTY_RB_MIRROR"); value != nullptr) {
 		m_mirror_env = value[0] == '1';
@@ -854,6 +978,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			if (m_inplace_readback && buffer.IsHostReadable()) {
 				downloaded = ReadBackInPlace(buffer, start, end - start);
 				if (downloaded) {
+					SrtReadStats::NotePath(SrtReadStats::Path::InPlace);
 					m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 				}
 			}
@@ -2331,6 +2456,14 @@ void BufferCache::RefreshReadbackWaitToggles() {
 }
 
 void BufferCache::FlushIfRequested() {
+	if (m_early_flush) {
+		// A known producer: submit it now, so its consumer's readback waits for it only.
+		m_early_flush = false;
+		m_early_flushes++;
+		m_flush_throttle.Cancel();
+		m_scheduler.Flush();
+		return;
+	}
 	if (!m_flush_throttle.Requested()) {
 		return;
 	}
@@ -2417,6 +2550,119 @@ void BufferCache::RecordMirrorCopies() {
 	                       vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eAllCommands,
 	                       {}, 1, &after, 0, nullptr, 0, nullptr);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::RbMirrorCopies, copies.size());
+}
+
+bool BufferCache::CanCopyGpuWord(uint64_t address) {
+	if ((address & 3u) != 0 || !GuestGpu::IsGpuThread()) {
+		return false;
+	}
+	const auto* owner = m_page_table.Find(address >> PageTable::kPageBits);
+	if (owner == nullptr || IsBufferInvalid(*owner)) {
+		return false;
+	}
+	const auto& buffer = m_slot_buffers[*owner];
+	// CPU-written bytes the buffer has not received yet are newer than its copy.
+	return !buffer.IsZeroCopy() && buffer.Handle() && buffer.IsInBounds(address, 4) &&
+	       !IsRegionCpuModified(address, 4);
+}
+
+void BufferCache::RecordGpuWordCopies(vk::Buffer dst, std::span<const GpuWordCopy> copies) {
+	if (copies.empty()) {
+		return;
+	}
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto native = command.Handle();
+	// Every earlier write (shaders, transfers) before the copies read; the destination was
+	// written by the host before submission.
+	vk::MemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
+	                       nullptr);
+	std::vector<vk::BufferCopy> regions;
+	vk::Buffer                  source;
+	const auto                  flush = [&] {
+        if (!regions.empty()) {
+            native.copyBuffer(source, dst, static_cast<uint32_t>(regions.size()), regions.data());
+            regions.clear();
+        }
+	};
+	for (const auto& copy: copies) {
+		const auto& buffer = m_slot_buffers[*m_page_table.Find(copy.address >> PageTable::kPageBits)];
+		if (buffer.Handle() != source) {
+			flush();
+			source = buffer.Handle();
+		}
+		regions.emplace_back(buffer.Offset(copy.address), copy.dst_offset, 4);
+	}
+	flush();
+	// The copied words before every later read, and every later write of the sources after
+	// the copies.
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eTransferRead;
+	after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
+	                      vk::AccessFlagBits::eHostRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+	                       {}, 1, &after, 0, nullptr, 0, nullptr);
+}
+
+void BufferCache::RecordGpuWordChecks(std::span<const GpuWordCopy> copies,
+                                      std::span<const uint32_t> expected) {
+	constexpr uint32_t Slots = 16384;
+	if (!m_word_checks) {
+		m_word_checks = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                         vk::BufferUsageFlagBits::eTransferDst,
+		                                         uint64_t {Slots} * 4u);
+	}
+	std::vector<GpuWordCopy> slots;
+	const auto               tick = m_scheduler.CurrentTick();
+	for (size_t i = 0; i < copies.size() && i < expected.size(); ++i) {
+		// A slot is reused only after the check that held it ran.
+		if (m_word_checks_pending.size() >= Slots) {
+			break;
+		}
+		const auto slot = m_word_check_next;
+		m_word_check_next = (m_word_check_next + 1u) % Slots;
+		slots.push_back({copies[i].address, uint64_t {slot} * 4u});
+		m_word_checks_pending.push_back({slot, expected[i], tick, copies[i].address});
+	}
+	RecordGpuWordCopies(m_word_checks->Handle(), slots);
+}
+
+bool BufferCache::WouldFlushRead(uint64_t vaddr, uint64_t size) {
+	return HasGpuDirtyBytes(vaddr, size) &&
+	       (HasUnsubmittedWrite(vaddr, size) || m_address_writes_pending ||
+	        m_address_write_tick == m_scheduler.CurrentTick());
+}
+
+uint64_t BufferCache::PollGpuWordChecks(uint64_t* checked) {
+	if (m_word_checks && !m_word_checks_pending.empty()) {
+		const auto* mapped = reinterpret_cast<const uint32_t*>(m_word_checks->Mapped().data());
+		size_t      done   = 0;
+		for (const auto& check: m_word_checks_pending) {
+			if (!m_scheduler.IsFree(check.tick)) {
+				break;
+			}
+			done++;
+			m_word_checks_done++;
+			if (mapped[check.slot] != check.expected) {
+				if (m_word_check_mismatches++ < 16) {
+					std::fprintf(stderr,
+					             "[srtgpu-fwd] VERIFY MISMATCH at 0x%016" PRIx64 ": GPU copy 0x%08x, read back 0x%08x\n",
+					             check.address, mapped[check.slot], check.expected);
+				}
+			}
+		}
+		m_word_checks_pending.erase(m_word_checks_pending.begin(),
+		                            m_word_checks_pending.begin() + static_cast<std::ptrdiff_t>(done));
+	}
+	if (checked != nullptr) {
+		*checked = m_word_checks_done;
+	}
+	return m_word_check_mismatches;
 }
 
 bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size) {

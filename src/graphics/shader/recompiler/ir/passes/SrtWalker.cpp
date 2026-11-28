@@ -16,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -198,6 +199,39 @@ std::atomic<uint16_t>               g_guard_none[GuardSlots] {};
 const void*                         g_guard_table  = g_guard_none;
 std::atomic<const void*>            g_guard_counts = g_guard_none;
 std::atomic<SrtGuardedLoad>         g_guard_load   = nullptr;
+std::atomic<SrtForwardedLoad>       g_forward_load = nullptr;
+std::atomic<SrtBranchLoad>          g_branch_load  = nullptr;
+
+// Flattened-SRT words of branch-only reads, by tag; entries are immutable and never freed (one
+// per such read of a compiled walker). Chunked, so readers need no lock while compiles append.
+constexpr uint64_t                         BranchTagBit    = uint64_t {1} << 40u;
+constexpr uint32_t                         BranchChunkBits = 14u;
+constexpr uint32_t                         BranchChunks    = 256u;
+std::atomic<const std::vector<uint32_t>**> g_branch_words[BranchChunks] {};
+std::atomic<uint32_t>                      g_branch_count {0};
+std::mutex                                 g_branch_mutex;
+
+uint64_t RegisterBranchWords(std::vector<uint32_t> words) {
+	std::scoped_lock lock(g_branch_mutex);
+	const auto index = g_branch_count.load(std::memory_order_relaxed);
+	const auto chunk = index >> BranchChunkBits;
+	if (chunk >= BranchChunks) return 0;
+	auto* slots = g_branch_words[chunk].load(std::memory_order_relaxed);
+	if (slots == nullptr) {
+		slots = new const std::vector<uint32_t>* [size_t {1} << BranchChunkBits] {};
+		g_branch_words[chunk].store(slots, std::memory_order_release);
+	}
+	slots[index & ((1u << BranchChunkBits) - 1u)] = new std::vector<uint32_t>(std::move(words));
+	g_branch_count.store(index + 1u, std::memory_order_release);
+	return BranchTagBit | index;
+}
+
+const std::vector<uint32_t>* BranchWords(uint64_t tag) {
+	const auto index = static_cast<uint32_t>(tag & (BranchTagBit - 1u));
+	if (index >= g_branch_count.load(std::memory_order_acquire)) return nullptr;
+	const auto* const* slots = g_branch_words[index >> BranchChunkBits].load(std::memory_order_acquire);
+	return slots != nullptr ? slots[index & ((1u << BranchChunkBits) - 1u)] : nullptr;
+}
 std::atomic<SrtWalkerGuardMode>     g_guard_mode   = SrtWalkerGuardMode::Off;
 std::atomic<bool>                   g_guard_count  = false;
 std::atomic<uint64_t>               g_guard_walks = 0, g_guard_served = 0, g_guard_declined = 0;
@@ -205,11 +239,30 @@ std::atomic<uint64_t>               g_guard_verified = 0, g_guard_mismatches = 0
 
 static_assert(sizeof(std::atomic<const void*>) == sizeof(void*));
 
-// Called by walker code with the load's address; bit 32 of the result says eax holds the value.
-uint64_t KYTY_SYSV_ABI GuardedLoad(uint64_t address) {
+// Called by walker code with the load's address and, for a load the walk only forwards into the
+// flattened SRT, its word + 1 (else 0); bit 32 of the result says eax holds the value.
+uint64_t KYTY_SYSV_ABI GuardedLoad(uint64_t address, uint64_t forward) {
 	uint32_t   value = 0;
 	const auto load  = g_guard_load.load(std::memory_order_relaxed);
 	const bool counting = g_guard_count.load(std::memory_order_relaxed);
+	if ((forward & BranchTagBit) != 0) {
+		// A read only branch conditions (and flattened-SRT words copied on the GPU) use.
+		const auto branch = g_branch_load.load(std::memory_order_relaxed);
+		const auto* words = BranchWords(forward);
+		bool        unknown = false;
+		if (branch != nullptr && words != nullptr && branch(address, *words, value, unknown)) {
+			if (counting) g_guard_served.fetch_add(1, std::memory_order_relaxed);
+			return unknown ? (uint64_t {1} << 33u) : ((uint64_t {1} << 32u) | value);
+		}
+		forward = 0;
+	}
+	if (forward != 0) {
+		const auto forwarded = g_forward_load.load(std::memory_order_relaxed);
+		if (forwarded != nullptr && forwarded(address, static_cast<uint32_t>(forward - 1u), value)) {
+			if (counting) g_guard_served.fetch_add(1, std::memory_order_relaxed);
+			return (uint64_t {1} << 32u) | value;
+		}
+	}
 	if (load != nullptr && load(address, value)) {
 		if (counting) g_guard_served.fetch_add(1, std::memory_order_relaxed);
 		return (uint64_t {1} << 32u) | value;
@@ -447,6 +500,8 @@ private:
 		Operand              result;
 		std::vector<Operand> args;
 		uint32_t             slot = 0, state = 0;
+		uint32_t             forward = 0; // A read only copied into flattened-SRT word forward - 1.
+		uint64_t             branch  = 0; // A read only conditions use (+ direct flat words): its tag.
 		Xbyak::Label         label;
 		bool                 pending = true, referenced = false, masked = false, called = false;
 	};
@@ -484,6 +539,12 @@ private:
 	Operand Analyze(uint32_t index);
 	Operand AnalyzeRead(Node& node, const auto& arg, Operand self);
 	void Layout();
+	void MarkForwardedReads(const std::vector<Operand>& conditions, const std::vector<Operand>& reads,
+	                        const std::vector<std::vector<Operand>>& descriptors,
+	                        const std::vector<Operand>& outputs);
+	void MarkBranchReads(const std::vector<Operand>& conditions, const std::vector<Operand>& reads,
+	                     const std::vector<std::vector<Operand>>& descriptors,
+	                     const std::vector<Operand>& outputs);
 	void Gate(std::vector<uint32_t>& gates, const Xbyak::Label& skip);
 	void Zero(uint32_t offset, uint32_t size);
 	void Branch(const Operand& operand, const Xbyak::Label& unknown);
@@ -810,6 +871,116 @@ WalkerCompiler::Operand WalkerCompiler::AnalyzeRead(Node& node, const auto& arg,
 	if (!vector || node.args[0].kind == Kind::Constant) return {};
 	node.args.resize(1);
 	return self;
+}
+
+// A raw read whose only use is one flattened-SRT word: no other node, condition, descriptor or
+// output takes its value, so the walk never interprets it.
+void WalkerCompiler::MarkForwardedReads(const std::vector<Operand>& conditions,
+                                        const std::vector<Operand>& reads,
+                                        const std::vector<std::vector<Operand>>& descriptors,
+                                        const std::vector<Operand>& outputs) {
+	std::vector<uint32_t> uses(m_nodes.size(), 0u), flat_uses(m_nodes.size(), 0u), flat(m_nodes.size(), 0u);
+	const auto use = [&](const Operand& operand) {
+		if (operand.kind == Kind::Node && operand.value < uses.size()) uses[operand.value]++;
+	};
+	for (const auto& node: m_nodes) {
+		for (const auto& arg: node.args) use(arg);
+		if (node.result.kind == Kind::Node && node.result.value < uses.size() &&
+		    &m_nodes[node.result.value] != &node) {
+			uses[node.result.value]++;
+		}
+	}
+	for (const auto& operand: conditions) use(operand);
+	for (const auto& words: descriptors) {
+		for (const auto& operand: words) use(operand);
+	}
+	for (const auto& operand: outputs) use(operand);
+	for (uint32_t slot = 0; slot < reads.size() && slot < m_plan.srt_reads.size(); ++slot) {
+		const auto& operand = reads[slot];
+		if (operand.kind != Kind::Node || operand.value >= uses.size()) continue;
+		flat_uses[operand.value]++;
+		flat[operand.value] = m_plan.srt_reads[slot].flat_offset;
+	}
+	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+		auto&      node = m_nodes[index];
+		const auto op   = node.inst->GetOpcode();
+		const bool read = op == ValueOpcode::LoadAddressU32 || op == ValueOpcode::ReadConstBuffer ||
+		                  op == ValueOpcode::LoadBufferU32;
+		if (read && uses[index] == 0u && flat_uses[index] == 1u && !node.referenced &&
+		    node.result == Operand {Kind::Node, index} && flat[index] < reads.size() &&
+		    flat[index] < UINT32_MAX - 1u) {
+			node.forward = flat[index] + 1u;
+		}
+	}
+	MarkBranchReads(conditions, reads, descriptors, outputs);
+}
+
+// A raw read whose value reaches only branch conditions (through any nodes that themselves feed
+// only conditions), apart from flattened-SRT words that are the read itself: the walk can treat it
+// as unknown (both successors reached, the union of their resources bound) while the GPU copies
+// those words.
+void WalkerCompiler::MarkBranchReads(const std::vector<Operand>& conditions, const std::vector<Operand>& reads,
+                                     const std::vector<std::vector<Operand>>& descriptors,
+                                     const std::vector<Operand>& outputs) {
+	const auto count = m_nodes.size();
+	std::vector<std::vector<uint32_t>> users(count);
+	std::vector<uint8_t> condition_root(count, 0), other_root(count, 0);
+	std::vector<std::vector<uint32_t>> flat_words(count);
+	const auto is_node = [&](const Operand& operand) { return operand.kind == Kind::Node && operand.value < count; };
+	for (uint32_t index = 0; index < count; ++index) {
+		const auto& node = m_nodes[index];
+		for (const auto& arg: node.args) {
+			if (is_node(arg)) users[arg.value].push_back(index);
+		}
+		if (is_node(node.result) && node.result.value != index) users[node.result.value].push_back(index);
+	}
+	for (const auto& operand: conditions) {
+		if (is_node(operand)) condition_root[operand.value] = 1;
+	}
+	for (const auto& words: descriptors) {
+		for (const auto& operand: words) {
+			if (is_node(operand)) other_root[operand.value] = 1;
+		}
+	}
+	for (const auto& operand: outputs) {
+		if (is_node(operand)) other_root[operand.value] = 1;
+	}
+	for (uint32_t slot = 0; slot < reads.size() && slot < m_plan.srt_reads.size(); ++slot) {
+		if (is_node(reads[slot])) flat_words[reads[slot].value].push_back(m_plan.srt_reads[slot].flat_offset);
+	}
+	// condition_only: the value reaches conditions only. Greatest fixpoint (cycles through Phis).
+	std::vector<uint8_t> condition_only(count, 1);
+	for (uint32_t index = 0; index < count; ++index) {
+		if (other_root[index] != 0 || !flat_words[index].empty() || m_nodes[index].referenced) condition_only[index] = 0;
+	}
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (uint32_t index = 0; index < count; ++index) {
+			if (condition_only[index] == 0) continue;
+			for (const auto user: users[index]) {
+				if (condition_only[user] == 0) {
+					condition_only[index] = 0;
+					changed               = true;
+					break;
+				}
+			}
+		}
+	}
+	for (uint32_t index = 0; index < count; ++index) {
+		auto&      node = m_nodes[index];
+		const auto op   = node.inst->GetOpcode();
+		const bool read = op == ValueOpcode::LoadAddressU32 || op == ValueOpcode::ReadConstBuffer ||
+		                  op == ValueOpcode::LoadBufferU32;
+		if (!read || node.forward != 0 || node.referenced || other_root[index] != 0 ||
+		    node.result != Operand {Kind::Node, index} || (users[index].empty() && condition_root[index] == 0)) {
+			continue;
+		}
+		if (!std::ranges::all_of(users[index], [&](uint32_t user) { return condition_only[user] != 0; })) continue;
+		bool words_ok = true;
+		for (const auto word: flat_words[index]) words_ok &= word < reads.size();
+		if (!words_ok) continue;
+		node.branch = RegisterBranchWords(flat_words[index]);
+	}
 }
 
 void WalkerCompiler::Layout() {
@@ -1145,8 +1316,18 @@ void WalkerCompiler::EmitRead(const Node& node) {
 		c.mov(c.rax, c.qword[c.rax]);
 		c.cmp(c.word[c.rax + c.rcx * 2], 0);
 		c.je(plain);
+		if (node.branch != 0) {
+			c.mov(c.r11, node.branch);
+		} else {
+			c.mov(c.r11d, node.forward);
+		}
 		c.call(m_guard);
 		c.jc(loaded);
+		if (node.branch != 0) {
+			// The guard left the value unknown: the node stays unknown (state 1).
+			c.bt(c.rcx, 33);
+			c.jc(m_ret, Near);
+		}
 		c.L(plain);
 		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
 		c.mov(c.eax, c.dword[c.r10]);
@@ -1414,6 +1595,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		}
 	}
 	for (const auto value: m_outputs) outputs.push_back(Evaluate(value, 0).operand);
+	if (resources) MarkForwardedReads(conditions, reads, descriptors, outputs);
 	Layout();
 
 	Xbyak::Label pass, fail, reset;
@@ -1493,6 +1675,16 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			const auto offset = slot < reads.size() ? m_plan.srt_reads[slot].flat_offset : UINT32_MAX;
 			if (offset >= reads.size()) {
 				c.jmp(fail, Near);
+				return;
+			}
+			const auto& operand = reads[slot];
+			if (operand.kind == Kind::Node && m_nodes[operand.value].branch != 0) {
+				// Left unknown by the guard: the GPU copies this word after the upload. (Out-of-line
+				// stubs keep a pointer to the label, so it lives as long as the other exits.)
+				auto& skip = exits.emplace_back();
+				Fetch(operand, skip);
+				c.mov(c.dword[c.rsi + offset * sizeof(uint32_t)], c.eax);
+				c.L(skip);
 				return;
 			}
 			Fetch(reads[slot], fail);
@@ -1582,6 +1774,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	const Xbyak::Reg64 saved[] = {c.rdi, c.rsi, c.rdx, c.r8, c.r9, c.r10, c.r11};
 	for (const auto& reg: saved) c.push(reg);
 	c.mov(c.rdi, c.r10);
+	c.mov(c.rsi, c.r11);
 	c.mov(c.rcx, c.rsp);
 	c.and_(c.rsp, ~uint32_t {15});
 	c.sub(c.rsp, 16);
@@ -1590,6 +1783,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	c.call(c.rax);
 	c.mov(c.rsp, c.qword[c.rsp]);
 	for (const auto& reg: saved | std::views::reverse) c.pop(reg);
+	c.mov(c.rcx, c.rax);
 	c.bt(c.rax, 32);
 	c.mov(c.eax, c.eax);
 	c.ret();
@@ -1664,6 +1858,14 @@ void SetSrtWalkerGuard(const void* counts, uint64_t slot_count, SrtGuardedLoad l
 	if (g_guard_mode.load(std::memory_order_relaxed) != SrtWalkerGuardMode::Off) {
 		g_guard_counts.store(counts, std::memory_order_relaxed);
 	}
+}
+
+void SetSrtWalkerBranchLoad(SrtBranchLoad branch) {
+	g_branch_load.store(branch, std::memory_order_relaxed);
+}
+
+void SetSrtWalkerForwardedLoad(SrtForwardedLoad forward) {
+	g_forward_load.store(forward, std::memory_order_relaxed);
 }
 
 void SetSrtWalkerGuardMode(SrtWalkerGuardMode mode) {

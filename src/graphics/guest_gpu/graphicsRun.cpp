@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
 
 #include "common/assert.h"
@@ -833,6 +834,7 @@ void CommandProcessor::RefreshLiveCommands(uint64_t dst, uint64_t size) {
 	    std::span(live.data(), count), dst, size, [](uint64_t begin, uint64_t bytes) {
 		    // Publishes the GPU-written bytes into guest memory, which the alias shows.
 		    std::vector<uint8_t> scratch(bytes);
+		    const SrtReadStats::SiteScope site(SrtReadStats::Site::Live);
 		    (void)LibKernel::Memory::TryReadBufferBacking(begin, scratch.data(), bytes);
 	    });
 	if (overlaps != 0) {

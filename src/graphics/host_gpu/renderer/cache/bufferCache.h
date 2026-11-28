@@ -167,6 +167,27 @@ public:
 	// (toggle rb_mirror). False when the mirror does not hold the GPU's current bytes yet: the
 	// caller reads them back, and the lines are mirrored from the next submission on.
 	[[nodiscard]] bool TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size);
+	// KYTY_SRT_EARLY_SUBMIT=1 (toggle srt_early_submit): the program of the dispatch being recorded
+	// (0 for draws, fills, copies). A program whose writes a readback had to flush and wait for
+	// (still in the open command buffer) is submitted right after each later dispatch of it.
+	void SetCurrentWriter(uint64_t program) noexcept { m_writer_program = program; }
+	// Whether a readback of these GPU-dirty bytes would have to flush and wait for the open
+	// command buffer (a write of them, or device-address writes, still unsubmitted).
+	[[nodiscard]] bool WouldFlushRead(uint64_t vaddr, uint64_t size);
+	// SRT GPU forwarding (KYTY_SRT_GPU_FORWARD): whether the cached VRAM buffer over the guest
+	// dword at `address` holds its newest bytes, so a GPU copy can take them instead of a readback.
+	[[nodiscard]] bool CanCopyGpuWord(uint64_t address);
+	struct GpuWordCopy {
+		uint64_t address    = 0; // Guest address of the dword.
+		uint64_t dst_offset = 0; // Byte offset in the destination buffer.
+	};
+	// Records, into the open command buffer, copies of those dwords (CanCopyGpuWord true) into
+	// `dst`, ordered after every earlier command and before every later one.
+	void RecordGpuWordCopies(vk::Buffer dst, std::span<const GpuWordCopy> copies);
+	// Verify mode: copies the dwords into a host-visible check buffer as well and compares them
+	// with `expected` once their tick has completed. Returns mismatches found so far.
+	void RecordGpuWordChecks(std::span<const GpuWordCopy> copies, std::span<const uint32_t> expected);
+	[[nodiscard]] uint64_t PollGpuWordChecks(uint64_t* checked);
 	// Called on the GPU thread when a guest CPU write faults into GPU-written memory.
 	void SetCpuWriteListener(std::function<void(uint64_t, uint64_t)> listener) {
 		m_cpu_write_listener = std::move(listener);
@@ -356,6 +377,41 @@ private:
 	ReadbackWait::FlushThrottle                       m_flush_throttle;
 	ReadbackWait::MirrorIndex                         m_mirror_index;
 	std::unique_ptr<Buffer>                           m_mirror;
+	// Early submission after known producers (KYTY_SRT_EARLY_SUBMIT).
+	struct EarlyWrite {
+		uint64_t begin = 0, end = 0, program = 0, op = 0;
+		uint32_t ordinal = 0; // Which dispatch of its program in the frame.
+	};
+	struct EarlyProducer {
+		uint64_t program = 0, last = 0; // last: m_early_readbacks when it last stalled > 1 ms.
+		uint32_t ordinal = 0;           // Submit after this dispatch of the program in a frame.
+	};
+	void                    RefreshEarlySubmit();
+	void                    LearnProducer(uint64_t begin, uint64_t end, bool device_address);
+	void                    CommitEarlyProducer();
+	bool                    m_early_env = false, m_early_on = false, m_early_flush = false;
+	uint64_t                m_writer_program = 0, m_address_writer = 0, m_early_tick = 0, m_early_op = 0;
+	uint64_t                m_early_near = 0;
+	std::vector<EarlyWrite> m_early_writes;
+	// (producer program, readback count when it last made a readback flush): submitted early
+	// while that was within the last 512 flushing readbacks (about 20 per frame).
+	std::vector<EarlyProducer> m_early_programs;
+	std::unordered_map<uint64_t, uint32_t> m_early_counts; // Dispatches per program this frame.
+	int                        m_early_frame = -1;
+	EarlyProducer              m_early_candidate {};
+	std::chrono::steady_clock::time_point m_early_candidate_start {};
+	uint64_t m_early_readbacks = 0;
+	std::chrono::steady_clock::time_point m_early_next {}, m_early_report {};
+	uint64_t m_early_flushes = 0, m_early_learned = 0, m_early_unknown = 0;
+	// SRT GPU forwarding verify mode: check slots, (slot, expected, tick) pending.
+	struct GpuWordCheck {
+		uint32_t slot = 0, expected = 0;
+		uint64_t tick = 0, address = 0;
+	};
+	std::unique_ptr<Buffer>                           m_word_checks;
+	std::vector<GpuWordCheck>                         m_word_checks_pending;
+	uint32_t                                          m_word_check_next = 0;
+	uint64_t m_word_checks_done = 0, m_word_check_mismatches = 0;
 	bool                                              m_tick_wait_env = true;
 	bool                                              m_mirror_env    = false;
 	bool                                              m_tick_wait     = false;

@@ -217,6 +217,39 @@ void TestWalkerGuardServesWatchedLoads() {
   Check(specialization_reads == 0, "guarded walker load used the specialization reader");
 }
 
+// A guarded load the walk only copies into the flattened SRT goes to the forwarded-load hook with
+// its word; a load another value needs (a pointer) never does.
+void TestWalkerForwardsFlatOnlyLoads() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  static const uint32_t dword = 0x12345678;
+  static std::vector<std::atomic<uint16_t>> counts(size_t{1} << 20u);
+  static std::vector<std::pair<uint64_t, uint32_t>> forwarded;
+  const auto address = reinterpret_cast<uint64_t>(&dword);
+  auto plan = Extract(SrtProgram(address));
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  SetSrtWalkerGuard(counts.data(), counts.size(), [](uint64_t load, uint32_t& value) {
+    value = *reinterpret_cast<const uint32_t*>(load);
+    return true;
+  });
+  SetSrtWalkerForwardedLoad([](uint64_t load, uint32_t flat, uint32_t& value) {
+    forwarded.emplace_back(load, flat);
+    value = 0xf00du;
+    return true;
+  });
+  SetSrtWalkerGuardMode(SrtWalkerGuardMode::On);
+  auto& slot = counts[(address >> 12u) & (counts.size() - 1)];
+  slot = 1;
+  Check(MaterializeResources(plan, {}, snapshot, specialization) &&
+            snapshot.flattened_srt == std::vector<uint32_t>{0xf00du},
+        "forwarded walker load did not fill its flattened-SRT word");
+  Check(forwarded.size() == 1 && forwarded[0] == std::pair<uint64_t, uint32_t>{address, 0u},
+        "forwarded walker load got the wrong address or word");
+  slot = 0;
+  SetSrtWalkerForwardedLoad(nullptr);
+  SetSrtWalkerGuardMode(SrtWalkerGuardMode::Off);
+}
+
 void TestNativeNestedSrtRefresh() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   std::array<uint32_t, 3> first{0u, 0x12345678u, 0xabcdef01u};
@@ -1973,6 +2006,7 @@ int main(int argc, char **argv) {
   TestLookaheadRevalidation();
   TestWalkerLoadsBypassSpecializationReader();
   TestWalkerGuardServesWatchedLoads();
+  TestWalkerForwardsFlatOnlyLoads();
   TestNativeNestedSrtRefresh();
   TestIntegerRuntimeValueFollowsSrtReads();
   TestSrtAliasesShareReads();
