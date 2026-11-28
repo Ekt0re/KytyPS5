@@ -1673,6 +1673,23 @@ void PipelineCache::TranslateAhead(AheadJob& job) {
 	} else {
 		PipelineCacheLog("Shader 0x{:016x}: translation ahead failed; the dispatch translates it",
 		                 job.params.hash);
+		// Keep the guest code of programs the CFG cannot build, for offline replay.
+		const auto* stage_name = ShaderRecompiler::StageName(job.stage);
+		const auto  slug       = stage_name != nullptr ? stage_name : "unknown";
+		const auto  dump       = [&](std::span<const uint32_t> words, const char* suffix) {
+			const auto path = Config::GetShaderLogFolder() /
+			                  fmt::format("cfg_failed/{}_{:016x}{}.bin", slug, job.params.hash,
+			                              suffix);
+			Common::File::CreateDirectories(path.parent_path());
+			Common::File file(path);
+			if (!file.IsInvalid()) {
+				file.Write(words.data(), words.size_bytes());
+			}
+		};
+		dump(code, "");
+		if (!job.back_code.empty()) {
+			dump(job.back_code, "_back");
+		}
 	}
 	{
 		std::scoped_lock lock(m_ahead_mutex);

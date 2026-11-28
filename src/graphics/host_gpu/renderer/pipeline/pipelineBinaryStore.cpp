@@ -271,6 +271,9 @@ void PipelineBinaryStore::Open(GraphicContext& graphics, const std::filesystem::
 		}
 		return;
 	}
+	// Keep the path in the impl before any driver call: vkGetPipelineKeyKHR on some drivers
+	// returns with rdi (callee-saved) clobbered, which killed `path` held in a register.
+	impl.path = path;
 	const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
 	if (d.vkGetPipelineKeyKHR == nullptr || d.vkCreatePipelineBinariesKHR == nullptr ||
 	    d.vkGetPipelineBinaryDataKHR == nullptr || d.vkReleaseCapturedPipelineDataKHR == nullptr ||
@@ -286,14 +289,13 @@ void PipelineBinaryStore::Open(GraphicContext& graphics, const std::filesystem::
 	}
 	const Key global_key = ToKey(global);
 	std::error_code error;
-	std::filesystem::create_directories(path.parent_path(), error);
-	impl.path = path;
+	std::filesystem::create_directories(impl.path.parent_path(), error);
 	const char* file_magic =
 	    graphics.pipeline_binary_internal_cache_disabled ? FileMagicComplete : FileMagicCached;
 	// An existing store must carry this driver's global key and this cache mode; other binaries
 	// are unusable here, so that file is set aside (never overwritten) and a new one started.
 	bool reuse = false;
-	if (std::FILE* existing = std::fopen(path.string().c_str(), "rb"); existing != nullptr) {
+	if (std::FILE* existing = std::fopen(impl.path.string().c_str(), "rb"); existing != nullptr) {
 		char     magic[8] {};
 		uint32_t size = 0;
 		Key      stored;
@@ -303,19 +305,20 @@ void PipelineBinaryStore::Open(GraphicContext& graphics, const std::filesystem::
 		stored.size = size;
 		std::fclose(existing);
 		if (!reuse || !(stored == global_key)) {
-			auto old = path;
+			auto old = impl.path;
 			old += ".old";
 			std::filesystem::remove(old, error);
-			std::filesystem::rename(path, old, error);
+			std::filesystem::rename(impl.path, old, error);
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "Pipeline binaries: {} was made by another driver or cache mode; moved to {}\n",
-			    path.string(), old.string()));
+			    impl.path.string(), old.string()));
 			reuse = false;
 		}
 	}
-	impl.file = std::fopen(path.string().c_str(), reuse ? "r+b" : "w+b");
+	impl.file = std::fopen(impl.path.string().c_str(), reuse ? "r+b" : "w+b");
 	if (impl.file == nullptr) {
-		Log::WriteToConsoleAndLog(fmt::format("Pipeline binaries: cannot open {}\n", path.string()));
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Pipeline binaries: cannot open {}\n", impl.path.string()));
 		return;
 	}
 	const auto start = std::chrono::steady_clock::now();
@@ -336,7 +339,7 @@ void PipelineBinaryStore::Open(GraphicContext& graphics, const std::filesystem::
 	}
 	impl.enabled = true;
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Pipeline binaries: {} holds {} pipelines ({:.1f} MB), indexed in {} ms\n", path.string(),
+	    "Pipeline binaries: {} holds {} pipelines ({:.1f} MB), indexed in {} ms\n", impl.path.string(),
 	    impl.index.size(), static_cast<double>(impl.file_size) / 1'000'000.0,
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
 	        .count()));
