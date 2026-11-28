@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/boundedUseLedger.h"
 
 #include <gtest/gtest.h>
 
@@ -6,6 +7,44 @@
 #include <cstring>
 
 namespace {
+
+// The same shape as the pipeline's failure record: a key and a use count. The ledger itself owns
+// neither a logger nor a device, so the bounds and counting are tested directly.
+struct Failure {
+	uint64_t hash  = 0;
+	uint32_t count = 0;
+};
+using Ledger = Common::BoundedUseLedger<Failure, 4>;
+
+TEST(KeepGoing, LedgerFillsToTheCapAndDropsLaterKeys) {
+	Ledger ledger;
+	for (uint64_t hash = 1; hash <= Ledger::Capacity; ++hash) {
+		ASSERT_NE(ledger.Add(hash), nullptr) << "hash " << hash;
+		EXPECT_EQ(ledger.Size(), hash);
+	}
+	EXPECT_EQ(ledger.Add(Ledger::Capacity + 1), nullptr);
+	EXPECT_EQ(ledger.Size(), Ledger::Capacity);
+	EXPECT_EQ(ledger.Find(Ledger::Capacity + 1), nullptr);
+	for (uint64_t hash = 1; hash <= Ledger::Capacity; ++hash) {
+		EXPECT_NE(ledger.Find(hash), nullptr);
+	}
+}
+
+TEST(KeepGoing, LedgerFindsExistingKeysAtTheCapAndCountsUses) {
+	Ledger ledger;
+	for (uint64_t hash = 1; hash <= Ledger::Capacity; ++hash) {
+		auto* entry = ledger.Add(hash);
+		ASSERT_NE(entry, nullptr);
+		entry->count = 1; // The call site records a first use when it adds a failure.
+	}
+	// A key already in the ledger is still updated when it is full; only new keys are dropped.
+	EXPECT_EQ(ledger.NoteUse(2), 2u);
+	EXPECT_EQ(ledger.NoteUse(2), 3u);
+	EXPECT_EQ(ledger.Find(2)->count, 3u);
+	EXPECT_EQ(ledger.NoteUse(1), 2u);
+	EXPECT_EQ(ledger.NoteUse(Ledger::Capacity + 1), 0u);
+	EXPECT_EQ(ledger.Size(), Ledger::Capacity);
+}
 
 TEST(KeepGoing, SnapshotDiagnosticBeforeLongjmp) {
 	std::jmp_buf recover;
