@@ -30,6 +30,7 @@
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/symbolDatabase.h"
+#include "loader/titlePatches.h"
 #include "loader/x64InstructionEmulator.h"
 
 #include <algorithm>
@@ -1640,6 +1641,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	const auto libc_path = Libs::LibKernel::FileSystem::GetRealFilename("/app0/sce_module/libc.prx");
 	auto* libc = Common::File::IsFileExisting(libc_path) ? LoadProgram(libc_path) : nullptr;
 	RelocateAll();
+	TitlePatches::Apply(m_programs.empty() ? nullptr : m_programs.front());
 
 	if (!game_patch.empty()) {
 		if (!GamePatch::Apply(game_patch, m_programs.empty() ? nullptr : m_programs.front(),
