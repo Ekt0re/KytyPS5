@@ -959,8 +959,11 @@ static bool TryReadBufferBackingCounted(Graphics::BufferCache& buffers, uint64_t
 	buffers.ReadMemory(vaddr, size);
 	const auto us = micros();
 	const bool ok = TryReadBacking(vaddr, data, size);
+	uint32_t value_word = 0, before_word = 0;
+	std::memcpy(&value_word, data, std::min<uint64_t>(size, 4));
+	std::memcpy(&before_word, before.data(), std::min<uint64_t>(size, 4));
 	Stats::NoteRead(vaddr, size, us, ok && compare && std::memcmp(before.data(), data, size) != 0,
-	                false);
+	                false, value_word, before_word);
 	return ok;
 }
 

@@ -167,6 +167,10 @@ public:
 	// (toggle rb_mirror). False when the mirror does not hold the GPU's current bytes yet: the
 	// caller reads them back, and the lines are mirrored from the next submission on.
 	[[nodiscard]] bool TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size);
+	// KYTY_SRT_EARLY_SUBMIT=1 (toggle srt_early_submit): the program of the dispatch being recorded
+	// (0 for draws, fills, copies). A program whose writes a readback had to flush and wait for
+	// (still in the open command buffer) is submitted right after each later dispatch of it.
+	void SetCurrentWriter(uint64_t program) noexcept { m_writer_program = program; }
 	// SRT GPU forwarding (KYTY_SRT_GPU_FORWARD): whether the cached VRAM buffer over the guest
 	// dword at `address` holds its newest bytes, so a GPU copy can take them instead of a readback.
 	[[nodiscard]] bool CanCopyGpuWord(uint64_t address);
@@ -370,6 +374,21 @@ private:
 	ReadbackWait::FlushThrottle                       m_flush_throttle;
 	ReadbackWait::MirrorIndex                         m_mirror_index;
 	std::unique_ptr<Buffer>                           m_mirror;
+	// Early submission after known producers (KYTY_SRT_EARLY_SUBMIT).
+	struct EarlyWrite {
+		uint64_t begin = 0, end = 0, program = 0;
+	};
+	void                    RefreshEarlySubmit();
+	void                    LearnProducer(uint64_t begin, uint64_t end, bool device_address);
+	bool                    m_early_env = false, m_early_on = false, m_early_flush = false;
+	uint64_t                m_writer_program = 0, m_address_writer = 0, m_early_tick = 0;
+	std::vector<EarlyWrite> m_early_writes;
+	// (producer program, readback count when it last made a readback flush): submitted early
+	// while that was within the last 512 flushing readbacks (about 20 per frame).
+	std::vector<std::pair<uint64_t, uint64_t>> m_early_programs;
+	uint64_t m_early_readbacks = 0;
+	std::chrono::steady_clock::time_point m_early_next {}, m_early_report {};
+	uint64_t m_early_flushes = 0, m_early_learned = 0, m_early_unknown = 0;
 	// SRT GPU forwarding verify mode: check slots, (slot, expected, tick) pending.
 	struct GpuWordCheck {
 		uint32_t slot = 0, expected = 0;

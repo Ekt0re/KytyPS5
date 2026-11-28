@@ -68,8 +68,17 @@ inline void ResetPath() noexcept {
 	return Detail::g_path;
 }
 
+// Producer tracking (round 2): the program of the draw/dispatch being recorded (0 for draws),
+// its writes and device-address writes, the end of each operation, and why a readback flushed.
+void SetWriter(uint64_t program) noexcept;
+void NoteWrite(uint64_t begin, uint64_t end);
+void NoteAddressWrite();
+void NoteOpEnd() noexcept;
+void NoteFlushReason(bool unsubmitted, bool device_address) noexcept;
+
 // One read of GPU-dirty bytes: `us` from the first look at the bytes to the published copy.
-void NoteRead(uint64_t address, uint64_t size, uint64_t us, bool changed, bool mirror_hit);
+void NoteRead(uint64_t address, uint64_t size, uint64_t us, bool changed, bool mirror_hit,
+              uint32_t value = 0, uint32_t before = 0);
 // After a walk: the values its readback-served loads returned, against the flattened SRT.
 void NoteWalkValues(std::span<const uint32_t> flat);
 // Called by the walker guard for a load served by a readback.

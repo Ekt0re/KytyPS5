@@ -439,6 +439,11 @@ void BufferCache::DownloadParts(std::vector<DownloadPart>& parts, uint64_t total
 		if (!detached) {
 			const bool device_address =
 			    !unsubmitted && (m_address_writes_pending || m_address_write_tick == tick);
+			SrtReadStats::NoteFlushReason(unsubmitted, device_address);
+			m_early_readbacks++;
+			if (m_early_on && (unsubmitted || device_address)) {
+				LearnProducer(begin, end, device_address);
+			}
 			if (unsubmitted || device_address) {
 				m_hot_writers.NoteWait(begin, end, device_address, true, TRACKER_PAGE_SIZE);
 				Common::PerfSummary::Add(Common::PerfSummary::Counter::RbHotNotes);
@@ -607,8 +612,83 @@ void BufferCache::MarkUnsubmittedWrite(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+void BufferCache::RefreshEarlySubmit() {
+	if (!m_early_env) {
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now >= m_early_next) {
+		m_early_next = now + std::chrono::milliseconds(250);
+		const int toggle = Common::RuntimeToggles::Find("srt_early_submit");
+		m_early_on       = toggle < 0 ? true : toggle == 1;
+	}
+	if (now >= m_early_report) {
+		m_early_report = now + std::chrono::seconds(10);
+		std::fprintf(stderr,
+		             "[srtgpu-early] on=%d programs=%zu early_submits=%" PRIu64 " learned=%" PRIu64
+		             " producer_unknown=%" PRIu64 "\n",
+		             m_early_on ? 1 : 0, m_early_programs.size(), m_early_flushes, m_early_learned,
+		             m_early_unknown);
+		m_early_flushes = m_early_learned = m_early_unknown = 0;
+	}
+}
+
+void BufferCache::LearnProducer(uint64_t begin, uint64_t end, bool device_address) {
+	uint64_t producer = 0;
+	if (device_address) {
+		producer = m_address_writer;
+	} else if (m_early_tick == m_scheduler.CurrentTick()) {
+		for (auto it = m_early_writes.rbegin(); it != m_early_writes.rend(); ++it) {
+			if (it->begin < end && begin < it->end) {
+				producer = it->program;
+				break;
+			}
+		}
+	}
+	if (producer == 0) {
+		m_early_unknown++;
+		return;
+	}
+	m_early_learned++;
+	for (auto& [program, last]: m_early_programs) {
+		if (program == producer) {
+			last = m_early_readbacks;
+			return;
+		}
+	}
+	if (m_early_programs.size() >= 64) {
+		m_early_programs.erase(std::ranges::min_element(m_early_programs, {}, &std::pair<uint64_t, uint64_t>::second));
+	}
+	m_early_programs.emplace_back(producer, m_early_readbacks);
+}
+
 void BufferCache::RecordPendingWrites() {
 	RefreshReadbackWaitToggles();
+	RefreshEarlySubmit();
+	if (m_early_on) {
+		const auto tick = m_scheduler.CurrentTick();
+		if (m_early_tick != tick) {
+			m_early_writes.clear();
+			m_early_tick = tick;
+		}
+		if (m_address_writes_pending) {
+			m_address_writer = m_writer_program;
+		}
+		if (m_writer_program != 0 && m_early_writes.size() < 65536) {
+			m_pending_writes.ForEach([this](uint64_t begin, uint64_t end) {
+				m_early_writes.push_back({begin, end, m_writer_program});
+			});
+		}
+		if (m_writer_program != 0) {
+			for (const auto& [program, last]: m_early_programs) {
+				if (program == m_writer_program && m_early_readbacks - last < 512) {
+					m_early_flush = true;
+					break;
+				}
+			}
+		}
+	}
+	m_writer_program = 0;
 	if (m_tick_wait && !m_hot_writers.Empty()) {
 		bool hot = m_address_writes_pending && m_hot_writers.DeviceAddressHot();
 		m_pending_writes.ForEach([&](uint64_t begin, uint64_t end) {
@@ -622,13 +702,17 @@ void BufferCache::RecordPendingWrites() {
 	if (m_mirror_on && m_address_writes_pending && m_mirror_index.RecentlyHit()) {
 		m_flush_throttle.Request();
 	}
-	m_pending_writes.ForEach([this](uint64_t begin, uint64_t end) {
+	const bool stats = SrtReadStats::Enabled();
+	if (stats && m_address_writes_pending) SrtReadStats::NoteAddressWrite();
+	m_pending_writes.ForEach([this, stats](uint64_t begin, uint64_t end) {
+		if (stats) SrtReadStats::NoteWrite(begin, end);
 		MarkUnsubmittedWrite(begin, end - begin);
 		// Upstream now records the writer tick here too: remember the same write for the
 		// opt-in piggyback ring so a later batch can consider it.
 		NoteRecentWrite(begin, end - begin);
 	});
 	m_pending_writes.Clear();
+	if (stats) SrtReadStats::NoteOpEnd();
 	if (m_address_writes_pending) {
 		m_address_writes_pending = false;
 		m_address_write_tick     = m_scheduler.CurrentTick();
@@ -688,6 +772,10 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	// toggle file has those lines.
 	if (const char* value = std::getenv("KYTY_RB_TICK_WAIT"); value != nullptr) {
 		m_tick_wait_env = value[0] != '0';
+	}
+	if (const char* value = std::getenv("KYTY_SRT_EARLY_SUBMIT"); value != nullptr) {
+		m_early_env = value[0] == '1';
+		m_early_on  = m_early_env;
 	}
 	if (const char* value = std::getenv("KYTY_RB_MIRROR"); value != nullptr) {
 		m_mirror_env = value[0] == '1';
@@ -2338,6 +2426,14 @@ void BufferCache::RefreshReadbackWaitToggles() {
 }
 
 void BufferCache::FlushIfRequested() {
+	if (m_early_flush) {
+		// A known producer: submit it now, so its consumer's readback waits for it only.
+		m_early_flush = false;
+		m_early_flushes++;
+		m_flush_throttle.Cancel();
+		m_scheduler.Flush();
+		return;
+	}
 	if (!m_flush_throttle.Requested()) {
 		return;
 	}

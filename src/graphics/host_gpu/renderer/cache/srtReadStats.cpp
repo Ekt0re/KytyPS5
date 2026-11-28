@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <unordered_map>
 #include <unordered_set>
+#include <string>
 #include <vector>
 
 namespace Libs::Graphics::SrtReadStats {
@@ -28,8 +29,33 @@ struct ProgramCell {
 	uint8_t  sites = 0;
 };
 
+struct Write {
+	uint64_t begin = 0, end = 0, program = 0, op = 0;
+};
+
+struct FlushKey {
+	uint64_t program = 0, address = 0;
+	bool     operator==(const FlushKey&) const = default;
+};
+struct FlushKeyHash {
+	size_t operator()(const FlushKey& k) const { return std::hash<uint64_t> {}(k.program * 0x9e3779b97f4a7c15ull ^ k.address); }
+};
+
+struct FlushProgram {
+	uint64_t reads = 0, us = 0, unsubmitted = 0, device = 0, producer_found = 0, distance = 0;
+	uint64_t same_address = 0, same_value = 0, changed = 0;
+	std::unordered_map<uint64_t, uint64_t> producers; // producer program -> reads
+};
+
 // Only the GPU command thread reads GPU-dirty bytes through TryReadBufferBacking.
 struct State {
+	std::vector<Write> writes = std::vector<Write>(8192);
+	uint64_t           write_next = 0, op = 0, writer = 0;
+	Write              address_write {};
+	bool               flush_unsubmitted = false, flush_device = false;
+	std::unordered_map<FlushKey, uint32_t, FlushKeyHash> last_values;
+	std::unordered_map<uint64_t, FlushProgram>          flush_programs;
+	uint64_t                                            detail_lines = 0;
 	std::array<std::array<Cell, static_cast<size_t>(Path::Count)>, static_cast<size_t>(Site::Count)> cells {};
 	std::array<uint64_t, static_cast<size_t>(Site::Count)> changed {};
 	std::array<uint64_t, static_cast<size_t>(Site::Count)> bytes {};
@@ -78,6 +104,25 @@ void Report(State& s) {
 		std::fprintf(stderr, "[srtgpu]  program %016" PRIx64 " n=%" PRIu64 " ms=%.1f flush=%" PRIu64 " sites=%02x\n", top[i].first,
 		             top[i].second.count, static_cast<double>(top[i].second.us) / 1000.0, top[i].second.flush, top[i].second.sites);
 	}
+	for (const auto& [program, f]: s.flush_programs) {
+		if (f.us < 20000) continue;
+		std::string producers;
+		std::vector<std::pair<uint64_t, uint64_t>> list(f.producers.begin(), f.producers.end());
+		std::ranges::sort(list, [](const auto& a, const auto& b) { return a.second > b.second; });
+		for (size_t i = 0; i < list.size() && i < 4; ++i) {
+			char item[64];
+			std::snprintf(item, sizeof(item), " %016" PRIx64 "x%" PRIu64, list[i].first, list[i].second);
+			producers += item;
+		}
+		std::fprintf(stderr,
+		             "[srtgpu]  flush program %016" PRIx64 " reads=%" PRIu64 " ms=%.1f unsubmitted=%" PRIu64 " device_addr=%" PRIu64
+		             " producer_found=%" PRIu64 " mean_ops_between=%.1f same_addr_as_before=%" PRIu64 " same_value=%" PRIu64
+		             " changed=%" PRIu64 " producers:%s\n",
+		             program, f.reads, static_cast<double>(f.us) / 1000.0, f.unsubmitted, f.device, f.producer_found,
+		             f.producer_found ? static_cast<double>(f.distance) / static_cast<double>(f.producer_found) : 0.0,
+		             f.same_address, f.same_value, f.changed, producers.c_str());
+	}
+	s.flush_programs.clear();
 	s.cells   = {};
 	s.changed = {};
 	s.bytes   = {};
@@ -99,10 +144,79 @@ bool Enabled() noexcept {
 	return enabled;
 }
 
-void NoteRead(uint64_t address, uint64_t size, uint64_t us, bool changed, bool mirror_hit) {
+void SetWriter(uint64_t program) noexcept {
+	Get().writer = program;
+}
+
+void NoteWrite(uint64_t begin, uint64_t end) {
+	auto& s = Get();
+	s.writes[s.write_next++ % s.writes.size()] = {begin, end, s.writer, s.op};
+}
+
+void NoteAddressWrite() {
+	auto& s         = Get();
+	s.address_write = {0, 0, s.writer, s.op};
+}
+
+void NoteOpEnd() noexcept {
+	auto& s  = Get();
+	s.writer = 0;
+	s.op++;
+}
+
+void NoteFlushReason(bool unsubmitted, bool device_address) noexcept {
+	auto& s             = Get();
+	s.flush_unsubmitted = unsubmitted;
+	s.flush_device      = device_address;
+}
+
+void NoteRead(uint64_t address, uint64_t size, uint64_t us, bool changed, bool mirror_hit,
+              uint32_t value, uint32_t before) {
 	auto&      s    = Get();
 	const auto site = static_cast<size_t>(Detail::g_site);
 	const auto path = mirror_hit ? Path::Mirror : Detail::g_path;
+	if (path == Path::Flush) {
+		auto& f = s.flush_programs[Detail::g_program];
+		f.reads++;
+		f.us += us;
+		f.changed += changed ? 1u : 0u;
+		f.unsubmitted += s.flush_unsubmitted ? 1u : 0u;
+		f.device += s.flush_device ? 1u : 0u;
+		// The newest recorded write that overlaps the bytes read.
+		const Write* producer = nullptr;
+		const auto   count    = std::min<uint64_t>(s.write_next, s.writes.size());
+		for (uint64_t i = 0; i < count; ++i) {
+			const auto& w = s.writes[(s.write_next - 1 - i) % s.writes.size()];
+			if (w.begin < address + size && address < w.end) {
+				producer = &w;
+				break;
+			}
+		}
+		if (producer == nullptr && s.flush_device) producer = &s.address_write;
+		uint64_t producer_program = UINT64_MAX, distance = 0;
+		if (producer != nullptr) {
+			f.producer_found++;
+			distance = s.op - producer->op;
+			f.distance += distance;
+			producer_program = producer->program;
+			f.producers[producer_program]++;
+		}
+		const FlushKey key {Detail::g_program, address};
+		if (const auto found = s.last_values.find(key); found != s.last_values.end()) {
+			f.same_address++;
+			f.same_value += found->second == value ? 1u : 0u;
+		}
+		s.last_values[key] = value;
+		if (s.detail_lines < 400) {
+			s.detail_lines++;
+			std::fprintf(stderr,
+			             "[srtgpu-flush] op=%" PRIu64 " consumer=%016" PRIx64 " site=%s addr=0x%016" PRIx64 " size=%" PRIu64
+			             " value=0x%08x before=0x%08x unsubmitted=%d device_addr=%d producer=%016" PRIx64 " ops_between=%" PRIu64
+			             " ms=%.2f\n",
+			             s.op, Detail::g_program, SiteNames[site], address, size, value, before, s.flush_unsubmitted ? 1 : 0,
+			             s.flush_device ? 1 : 0, producer_program, distance, static_cast<double>(us) / 1000.0);
+		}
+	}
 	auto&      cell = s.cells[site][static_cast<size_t>(path)];
 	cell.count++;
 	cell.us += us;
