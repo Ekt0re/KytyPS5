@@ -2293,15 +2293,16 @@ void PipelineCache::WriteDriverCache() const {
 	                 Common::PathToString(m_driver_cache_path));
 }
 
-// KYTY_MESH_INDIRECT_GPU=1 (runtime toggle mesh_indirect_gpu overrides it; off by default): where
+// KYTY_MESH_INDIRECT_GPU (on unless 0; runtime toggle mesh_indirect_gpu overrides it): where
 // the task shader is not usable (AMD), indirect mesh draws keep their records on the GPU. A
 // compute pass turns each record into a mesh launch and a parameter block the mesh shader reads by
-// device address (RenderExecutor::RecordMeshIndirectPrepass), instead of the CPU reading the
-// records back (one GPU wait per readback). The toggle is re-read every 200 ms.
+// device address (MeshIndirectPrepass in renderDraw.cpp), instead of the CPU reading the
+// records back (one GPU wait per readback). The toggle is re-read every 200 ms. World A/B
+// (il_ab2, il_ab3): args copy-back waits 25-30 ms/f -> 0, wall time per operation -5 to -11 %.
 static bool MeshIndirectGpuEnabled() {
 	static const bool env = [] {
 		const char* text = std::getenv("KYTY_MESH_INDIRECT_GPU");
-		return text != nullptr && text[0] == '1';
+		return text == nullptr || text[0] != '0';
 	}();
 	if (!Common::RuntimeToggles::Enabled()) {
 		return env;

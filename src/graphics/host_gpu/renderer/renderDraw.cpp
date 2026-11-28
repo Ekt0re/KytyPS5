@@ -707,7 +707,7 @@ struct MeshTaskParams {
 // records. Each packet is a job (MeshIndirectJob) in a host-visible ring; one dispatch converts a
 // batch of jobs, a workgroup row per job.
 //
-// Batching (KYTY_MESH_INDIRECT_BATCH, on unless 0; runtime toggle mesh_indirect_batch): the first
+// Batching (KYTY_MESH_INDIRECT_BATCH=1, off by default; runtime toggle mesh_indirect_batch): the first
 // packet of a batch ends rendering and splits the command buffer; the pass is recorded at the end of
 // the earlier buffer when it is submitted, so it converts that packet and every later one that joins
 // the batch. A packet joins only while the rendering instance the batch's last packet drew in is
@@ -772,7 +772,7 @@ public:
 	static bool BatchEnabled() {
 		static const bool env = [] {
 			const char* text = std::getenv("KYTY_MESH_INDIRECT_BATCH");
-			return text == nullptr || text[0] != '0';
+			return text != nullptr && text[0] == '1';
 		}();
 		if (!Common::RuntimeToggles::Enabled()) {
 			return env;
