@@ -528,8 +528,15 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 		}
 	}
 	const auto parse_ms = MillisecondsSince(start) - read_ms;
+	const auto kept_bytes = reusable ? bytes.size() - records.size() : 0;
+	if (!reusable) {
+		// Nothing loaded refers to the old store, and Windows does not truncate a mapped file:
+		// the writer's Create below failed while this mapping lived, so a store of another key
+		// was never replaced.
+		store_data.reset();
+	}
 	// A damaged record ends the store; the records before it stay.
-	if (!m_store.Open(path, header, reusable ? bytes.size() - records.size() : 0)) {
+	if (!m_store.Open(path, header, kept_bytes)) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "Shader cache: {} is being written by another process (a precompile or another game of "
 		    "this stamp); this run reads it but stores nothing\n",

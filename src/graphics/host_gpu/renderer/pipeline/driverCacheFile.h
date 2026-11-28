@@ -91,7 +91,11 @@ public:
 	static DriverCacheFile Map(const std::filesystem::path& path) {
 		DriverCacheFile result;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		result.file_handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+		// Shared for writing: the shader store's writer appends to the file while it is mapped
+		// (PipelineCache::WarmUp). With FILE_SHARE_READ alone its open failed on Windows, and the
+		// store was never written again.
+		result.file_handle = CreateFileW(path.c_str(), GENERIC_READ,
+		                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
 		                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (result.file_handle == INVALID_HANDLE_VALUE) {
 			return ReadIntoOwned(path);
