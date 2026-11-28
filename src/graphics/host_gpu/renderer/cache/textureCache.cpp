@@ -28,6 +28,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -35,7 +36,9 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <fmt/format.h>
@@ -237,7 +240,71 @@ static void LogLargeImageExtent(const ImageInfo& info) {
 	                                      info.resources.levels));
 }
 
+// KYTY_IMG_CHURN=1 (diagnostic): images created and destroyed per guest address, with the shapes
+// and call sites seen; every 5 s the addresses with the most creations are logged.
+namespace {
+struct ChurnStats {
+	struct Entry {
+		uint64_t                 created   = 0;
+		uint64_t                 destroyed = 0;
+		std::vector<std::string> shapes; // Up to 4 distinct.
+	};
+	std::mutex                                 mutex;
+	std::unordered_map<uint64_t, Entry>        by_address;
+	std::chrono::steady_clock::time_point      last = std::chrono::steady_clock::now();
+	static bool Enabled() {
+		static const bool enabled = [] {
+			const char* value = std::getenv("KYTY_IMG_CHURN");
+			return value != nullptr && value[0] != '0';
+		}();
+		return enabled;
+	}
+	static ChurnStats& Get() {
+		static ChurnStats stats;
+		return stats;
+	}
+	void Report() {
+		const auto now = std::chrono::steady_clock::now();
+		if (now - last < std::chrono::seconds(5)) return;
+		last = now;
+		std::vector<std::pair<uint64_t, const Entry*>> top;
+		for (const auto& [address, entry]: by_address) top.emplace_back(address, &entry);
+		std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second->created > b.second->created; });
+		std::string text = fmt::format("[img-churn] addresses={}", by_address.size());
+		for (size_t i = 0; i < std::min<size_t>(top.size(), 8); ++i) {
+			text += fmt::format("\n[img-churn]   0x{:010x} created={} destroyed={}", top[i].first,
+			                    top[i].second->created, top[i].second->destroyed);
+			for (const auto& shape: top[i].second->shapes) text += " | " + shape;
+		}
+		Log::WriteToConsoleAndLog(text + "\n");
+		by_address.clear();
+	}
+};
+thread_local const char* g_insert_site = "find";
+struct InsertSite {
+	const char* previous;
+	explicit InsertSite(const char* site): previous(g_insert_site) { g_insert_site = site; }
+	~InsertSite() { g_insert_site = previous; }
+};
+} // namespace
+
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
+	if (ChurnStats::Enabled()) {
+		auto&            stats = ChurnStats::Get();
+		std::scoped_lock lock {stats.mutex};
+		auto&            entry = stats.by_address[info.data.address];
+		entry.created++;
+		auto shape = fmt::format("{} {}x{}x{} fmt={} guest={} lv={} ly={} tile={} meta={} size=0x{:x}",
+		                         g_insert_site, info.extent.width, info.extent.height,
+		                         info.extent.depth, static_cast<int>(info.pixel_format),
+		                         static_cast<int>(info.guest_format), info.resources.levels,
+		                         info.resources.layers, static_cast<int>(info.tile_mode),
+		                         static_cast<int>(info.metadata.kind), info.data.size);
+		if (entry.shapes.size() < 4 && std::ranges::find(entry.shapes, shape) == entry.shapes.end()) {
+			entry.shapes.push_back(std::move(shape));
+		}
+		stats.Report();
+	}
 	auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	while (info.pixel_format != vk::Format::eUndefined &&
 	       m_slot_images[id].backing.image == nullptr) {
@@ -363,6 +430,11 @@ void TextureCache::UnregisterImage(ImageId id) {
 void TextureCache::DeleteImage(ImageId id) {
 	if (!m_slot_images[id].registered) {
 		return;
+	}
+	if (ChurnStats::Enabled()) {
+		auto&            stats = ChurnStats::Get();
+		std::scoped_lock lock {stats.mutex};
+		stats.by_address[m_slot_images[id].info.data.address].destroyed++;
 	}
 	DetachImage(id);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::ImagesDestroyed);
@@ -824,6 +896,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	info.htile_initial_clear = false;
 	ImageId replacement_id   = UnparkImage(info);
 	if (!replacement_id) {
+		const InsertSite site("depth-recreate");
 		replacement_id = InsertImage(info);
 	}
 	auto& replacement = m_slot_images[replacement_id];
@@ -1247,6 +1320,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	RefreshCopySource(source_id);
+	const InsertSite site("expand");
 	const auto expanded_id = InsertImage(info);
 	auto&      source      = m_slot_images[source_id];
 	if (source.binding.is_bound || source.binding.is_target) {
@@ -1610,6 +1684,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		ImageInfo info {};
 		info.data   = stencil;
 		info.extent = depth.info.extent;
+		const InsertSite site("stencil");
 		association = InsertImage(info);
 	}
 	auto& record = m_slot_images[association];
@@ -1763,6 +1838,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			}
 		}
 		if (!result) {
+			const InsertSite site(desc.heap ? "find-heap" : desc.type == BindingType::Texture ? "find-tex" : desc.type == BindingType::Storage ? "find-storage" : "find-target");
 			result         = InsertImage(desc.info);
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
