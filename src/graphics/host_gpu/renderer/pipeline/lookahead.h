@@ -139,6 +139,8 @@ public:
 	// Runtime switch (toggle lookahead): off drops everything queued and resolved.
 	void SetActive(bool active);
 	[[nodiscard]] bool Active() const { return m_active.load(std::memory_order_relaxed); }
+	// Toggle lookahead_fault_skip (default on): programs whose walks ahead fault are walked inline.
+	void SetFaultSkip(bool skip);
 	// Helpers that resolve (0 = all; toggle lookahead_one=1 gives 1).
 	void SetHelperLimit(uint32_t limit);
 	// Heap rows for walks ahead (set before jobs are queued).
@@ -201,8 +203,10 @@ private:
 		struct ProgramState {
 			uint32_t failures  = 0;
 			uint32_t successes = 0;
+			uint32_t faulting  = 0; // Resolves whose walker loads faulted.
 		};
 		std::unordered_map<const void*, ProgramState> programs;
+		uint64_t                                      fault_skip_epoch = 0;
 		std::unordered_set<const void*>               skipped;
 		std::unordered_map<const ShaderRecompiler::IR::ResourcePlan*,
 		                   std::unique_ptr<ShaderRecompiler::IR::WalkScratch>>
@@ -254,6 +258,8 @@ private:
 	std::atomic<void*>    m_peek_context {nullptr};
 	std::atomic<bool>     m_image_heap_present {false};
 	std::atomic<uint32_t> m_helper_limit {UINT32_MAX};
+	std::atomic<bool>     m_fault_skip {true};
+	std::atomic<uint64_t> m_fault_skip_epoch {0};
 	std::atomic<uint64_t> m_position {0}; // First job sequence of the submission executing.
 	std::deque<std::pair<uint64_t, uint64_t>> m_submissions; // (serial, first sequence); queue mutex.
 

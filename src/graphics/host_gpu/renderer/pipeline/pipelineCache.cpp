@@ -1656,6 +1656,7 @@ void PipelineCache::UpdateLookahead() {
 	// lookahead_verify=1: hits are walked inline again and compared (as KYTY_LOOKAHEAD=verify).
 	m_lookahead->SetVerify(Common::RuntimeToggles::Find("lookahead_verify") > 0);
 	m_lookahead->SetHelperLimit(Common::RuntimeToggles::Find("lookahead_one") > 0 ? 1u : 0u);
+	m_lookahead->SetFaultSkip(Common::RuntimeToggles::Find("lookahead_fault_skip") != 0);
 }
 
 void PipelineCache::LookaheadStage(ShaderType stage, const ShaderParams& params,
