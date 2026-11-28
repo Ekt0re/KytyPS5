@@ -240,6 +240,10 @@ private:
 	                                     bool is_written, Common::SlotId image);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
 	                  uint64_t total_size);
+	// Uploads the CPU-dirty bytes of `queued` that `mapped` covers (SynchronizeBda's work).
+	void SynchronizeBdaRanges(const RangeSet& queued, const RangeSet& mapped);
+	// GTA VI chunk snapshot: the chunk fence and cached-buffer refresh for a copied pool read.
+	void MarkChunkRead(uint64_t vaddr, uint64_t tick);
 	void RecordUploadStats(uint64_t address, const uint8_t* data, uint64_t size);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, Common::SlotId id);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
