@@ -104,8 +104,9 @@ uint64_t BuildStamp() {
 //     translations ahead, SpirvProfile's meaning for the same bytes).
 // Version 1 leaves the header as it was before the constant existed. Version 2 adds the negative
 // FailedProgram record to the record stream; translator capability generations travel inside that
-// record and do not change the header again.
-constexpr uint64_t StoreFormatVersion = 2;
+// record and do not change the header again. Version 3 adds the shared-memory storage bit to the
+// serialized compute static_state (IoKey); a store from an earlier version must not serve it.
+constexpr uint64_t StoreFormatVersion = 3;
 
 static_assert(sizeof(PipelineStaticParameters) == 118 && sizeof(PipelineRenderingState) == 44 &&
                   sizeof(PipelineVertexInputState) == 354 && sizeof(GraphicsPipelineKey) == 548 &&
