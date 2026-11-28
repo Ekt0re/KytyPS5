@@ -568,8 +568,8 @@ static DispatchArgsGuard& GetDispatchArgsGuard(RenderContext& context) {
 // dispatch will read. The cache state is sampled before the bindings are final, and the copy is
 // recorded after they are final: a difference on a range the cache believed synced is a missed
 // upload. The copy is submitted and waited for before the dispatch is recorded, so findings are
-// logged even when the dispatch itself hangs. The switch is off by default and the comparison is
-// generic: no program identity or per-program selection is involved.
+// logged even when the dispatch itself hangs. The switch is off by default. KYTY_BUFFER_PROBE_FILTER
+// narrows which dispatches are probed by program hash or guest range; unset keeps every dispatch.
 namespace {
 
 struct BufferProbeBinding {
@@ -599,6 +599,15 @@ public:
 			return env != nullptr && env[0] == '1' && env[1] == '\0';
 		}();
 		return enabled;
+	}
+
+	// KYTY_BUFFER_PROBE_FILTER, read once. Unset keeps the old behaviour (every dispatch is
+	// probed); a set filter skips the copy submission and wait for dispatches that do not match.
+	[[nodiscard]] static bool FilterMatches(const PreparedBindings& bindings) {
+		static const auto filter =
+		    BufferProbe::Filter::Parse(std::getenv("KYTY_BUFFER_PROBE_FILTER"));
+		return filter.Matches(bindings.runtime->module->info.shader_hash,
+		                      bindings.buffer_sources);
 	}
 
 	// Before the cache binds the buffers: remember what it believes about every bound range.
@@ -714,12 +723,12 @@ private:
 			for (size_t b = a + 1; b < probed.size(); b++) {
 				const auto& x = probed[a];
 				const auto& y = probed[b];
-				if (x.guest >= y.guest + y.size || y.guest >= x.guest + x.size) continue;
-				const bool  same_buffer = x.source == y.source;
 				const bool  same_stream = x.source == stream && y.source == stream;
-				const int64_t delta_x = static_cast<int64_t>(x.host_start) - static_cast<int64_t>(x.guest);
-				const int64_t delta_y = static_cast<int64_t>(y.host_start) - static_cast<int64_t>(y.guest);
-				if ((same_buffer || same_stream) && delta_x == delta_y) continue;
+				const bool  same_host   = x.source == y.source || same_stream;
+				const auto kind = BufferProbe::FindAlias(
+				    {x.index, x.guest, x.size, x.host_start, x.written},
+				    {y.index, y.guest, y.size, y.host_start, y.written}, same_host);
+				if (kind == BufferProbe::AliasKind::None) continue;
 				char text[320];
 				std::snprintf(text, sizeof(text),
 				              "[buffer-probe] SPLIT-ALIAS dispatch=%u buf=%u (guest=0x%012" PRIx64
@@ -727,9 +736,7 @@ private:
 				              " size=0x%" PRIx64 " written=%d) overlap in guest memory but are bound to "
 				              "different host ranges (%s): the program's views of the shared bytes diverge",
 				              dispatch, x.index, x.guest, x.size, x.written ? 1 : 0, y.index, y.guest,
-				              y.size, y.written ? 1 : 0,
-				              same_buffer || same_stream ? "same buffer, different offsets"
-				                                         : "different buffers");
+				              y.size, y.written ? 1 : 0, BufferProbe::AliasReason(kind));
 				lines.emplace_back(text);
 			}
 		}
@@ -1159,7 +1166,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	PreparedBindings* descriptor_stage = &bindings;
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
-	const bool buffer_probe = BufferProbeRunner::Enabled();
+	const bool buffer_probe = BufferProbeRunner::Enabled() && BufferProbeRunner::FilterMatches(bindings);
 	std::vector<BufferProbe::CacheState> probe_states;
 	if (buffer_probe) probe_states = BufferProbeRunner::SampleCacheState(m_context, bindings);
 	if (program.has_address_writes) {
@@ -1452,7 +1459,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	const auto& program = input_info.stage.module->info;
-	const bool buffer_probe = BufferProbeRunner::Enabled();
+	const bool buffer_probe = BufferProbeRunner::Enabled() && BufferProbeRunner::FilterMatches(bindings);
 	std::vector<BufferProbe::CacheState> probe_states;
 	if (buffer_probe) probe_states = BufferProbeRunner::SampleCacheState(m_context, bindings);
 	if (program.has_address_writes) {
