@@ -224,6 +224,7 @@ enum class Counter {
 	LaHelperMajorFaults, // Major page faults ... (Linux).
 	LaHelperSwitches,    // Involuntary context switches of helpers while resolving (Linux).
 	LaHelperSegv,        // Walker loads of walks ahead served by the exception handler (a fault each).
+	LaSkippedFaulting,   // Programs a helper stopped walking ahead because their walks fault.
 	Count
 };
 

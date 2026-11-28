@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/lookahead.h"
+#include "graphics/host_gpu/renderer/pipeline/lookaheadFaults.h"
 
 #include "common/perfSummary.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -108,6 +109,9 @@ uint32_t WaitMicros() {
 
 // A program whose walks ahead fail this often, and never succeed, is not walked ahead again.
 constexpr uint32_t MaxFailuresWithoutSuccess = 8;
+// A program whose walks ahead fault this often is not walked ahead again (toggle
+// lookahead_fault_skip=0 keeps walking them).
+constexpr uint32_t MaxFaultingResolves = 2;
 
 template <typename T>
 bool SameVectors(const std::vector<T>& a, const std::vector<T>& b) {
@@ -187,6 +191,13 @@ void Lookahead::Executing(uint64_t serial) {
 		m_submissions.erase(m_submissions.begin(), found);
 	}
 	m_queue_ready.notify_all();
+}
+
+void Lookahead::SetFaultSkip(bool skip) {
+	if (m_fault_skip.exchange(skip, std::memory_order_relaxed) == skip || skip) return;
+	// Off: programs skipped for faulting are walked ahead again (helpers read this flag; the
+	// skip sets are theirs, so they clear them themselves).
+	m_fault_skip_epoch.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Lookahead::SetHelperLimit(uint32_t limit) {
@@ -502,6 +513,12 @@ void Lookahead::Store(std::unique_ptr<Resolution> resolution, const std::stop_to
 
 void Lookahead::ResolveOne(Helper& helper, LookaheadJob&& job, const std::stop_token* stop) {
 	const auto fingerprint = job.fingerprint;
+	if (const auto epoch = m_fault_skip_epoch.load(std::memory_order_relaxed);
+	    epoch != helper.fault_skip_epoch) {
+		helper.fault_skip_epoch = epoch;
+		helper.skipped.clear();
+		for (auto& [program, state]: helper.programs) state.faulting = 0;
+	}
 	if (Stale(job.sequence) || helper.skipped.contains(job.program)) {
 		m_dropped++;
 		Add(Counter::LaDropped);
@@ -509,8 +526,18 @@ void Lookahead::ResolveOne(Helper& helper, LookaheadJob&& job, const std::stop_t
 		return;
 	}
 	auto resolution = std::make_unique<Resolution>();
-	const auto start = std::chrono::steady_clock::now();
+	const auto start  = std::chrono::steady_clock::now();
+	const auto faults = t_lookahead_faults;
 	const auto result = Resolve(helper, job, *resolution);
+	if (t_lookahead_faults != faults) {
+		// Its walker loads fault (protected or unmapped pages): each costs a signal and contends
+		// with the command thread's page protection changes. Such programs are walked inline.
+		auto& faulty = helper.programs[job.program].faulting;
+		if (++faulty >= MaxFaultingResolves && m_fault_skip.load(std::memory_order_relaxed)) {
+			helper.skipped.insert(job.program);
+			Add(Counter::LaSkippedFaulting);
+		}
+	}
 	Add(Counter::LaResolveUs,
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
 	                              std::chrono::steady_clock::now() - start)
