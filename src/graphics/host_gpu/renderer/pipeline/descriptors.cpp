@@ -110,6 +110,9 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 	       type == Prospero::ImageType::kColor2DMsaaArray;
 }
 
+// The snapshot being bound came from a branch-union walk (RebindBuffers sets it).
+static thread_local bool t_branch_union_snapshot = false;
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset) {
@@ -123,6 +126,12 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	const auto& graphics  = context.GetGraphics();
 	const auto  alignment = graphics.StorageMinAlignment();
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
+		// Branch union: a resource of the branch side the GPU does not take may be described by
+		// words that mean nothing there; the shader never reaches it.
+		if (t_branch_union_snapshot) {
+			SrtGpuForward::Add(SrtGpuForward::Counter::UnionNullRanges);
+			return {nullptr, 0, vk::WholeSize};
+		}
 		EXIT("storage buffer range is unsupported\n");
 	}
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
@@ -904,6 +913,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
+	t_branch_union_snapshot = snapshot.branch_union;
 	for (const auto& resource: program.info.buffers) {
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;

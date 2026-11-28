@@ -28,7 +28,8 @@ using Entry = std::pair<uint32_t, uint64_t>;
 // While a Scope is alive on the GPU thread, forwarded walker loads may be deferred.
 class Scope {
 public:
-	explicit Scope(Mode mode) noexcept;
+	// `forward`: flat-only walker loads may be deferred too (else only branch loads' words).
+	explicit Scope(Mode mode, bool forward = true) noexcept;
 	~Scope();
 	Scope(const Scope&)            = delete;
 	Scope& operator=(const Scope&) = delete;
@@ -37,11 +38,39 @@ public:
 };
 
 [[nodiscard]] Mode Active() noexcept;
+[[nodiscard]] bool ForwardAllowed() noexcept;
 // The walker's forwarded load decided to leave `flat_offset` to the GPU; `expected` is the value
 // read back (verify mode only).
 void Defer(uint32_t flat_offset, uint64_t address, uint32_t expected);
 
-enum class Counter : uint8_t { Deferred, Copied, CpuFallback, Walks, WalksDeferred, Count };
+// Branch union (KYTY_SRT_BRANCH_UNION=1|verify, toggle srt_branch_union, off by default): a walker
+// load that only branch conditions use (SrtWalker's branch load), whose readback would flush and
+// wait for the open command buffer, is left unknown: the walk reaches both successors and binds the
+// union of their resources; flattened-SRT words that are the load itself are copied on the GPU.
+// verify: walks with the union, then walks plainly (whose results are used) and counts resources
+// the plain walk binds that the union walk did not bind identically.
+[[nodiscard]] Mode BranchRefresh() noexcept;
+[[nodiscard]] Mode BranchEnvMode() noexcept;
+// While true on the GPU thread, branch loads may be left unknown.
+void               SetBranchActive(bool active) noexcept;
+[[nodiscard]] bool BranchActive() noexcept;
+void               NoteBranchUnknown() noexcept;
+[[nodiscard]] bool TakeBranchUnknown() noexcept; // Whether the walk left any load unknown.
+
+enum class Counter : uint8_t {
+	Deferred,
+	Copied,
+	CpuFallback,
+	Walks,
+	WalksDeferred,
+	UnionWalks,      // Walks that left a branch load unknown.
+	UnionUnknowns,   // Branch loads left unknown.
+	UnionFallbacks,  // Union walks that failed and were redone plainly.
+	UnionVerified,   // verify: walks compared.
+	UnionMismatches, // verify: walks whose plain resources the union walk did not cover.
+	UnionNullRanges, // Oversized storage buffers of union walks bound as null.
+	Count
+};
 void Add(Counter counter, uint64_t value = 1) noexcept;
 // Prints "[srtgpu-fwd]" every 10 s (GPU thread) with the verify results passed in.
 void Report(uint64_t checked, uint64_t mismatches);

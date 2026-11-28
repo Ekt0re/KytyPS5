@@ -93,6 +93,13 @@ void SetSrtWalkerGuard(const void* counts, uint64_t slot_count, SrtGuardedLoad l
 // bytes into the uploaded table) and return any value, or serve it like `load`.
 using SrtForwardedLoad = bool (*)(uint64_t address, uint32_t flat_offset, uint32_t& value);
 void SetSrtWalkerForwardedLoad(SrtForwardedLoad forward);
+// A guarded load whose value only branch conditions use (apart from flattened-SRT words that are
+// the load itself, listed in `flat_words`) calls `branch`: it may set `unknown` (the walk then
+// reaches both successors of those conditions and the host copies `flat_words` on the GPU) or
+// serve the value like `load`. False: the plain guarded load runs.
+using SrtBranchLoad = bool (*)(uint64_t address, const std::vector<uint32_t>& flat_words, uint32_t& value,
+                               bool& unknown);
+void SetSrtWalkerBranchLoad(SrtBranchLoad branch);
 enum class SrtWalkerGuardMode : uint8_t { Off, On, Verify };
 // Verify walks twice, guarded and plain, compares everything the walk wrote and counts
 // differences; the plain walk's results are used.

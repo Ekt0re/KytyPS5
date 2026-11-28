@@ -990,6 +990,12 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return TryReadBacking(vaddr, data, size);
 }
 
+bool WouldFlushRead(uint64_t vaddr, uint64_t size) {
+	return g_gpu_resources != nullptr && Graphics::GuestGpu::IsGpuThread() &&
+	       IsGpuAddressRange(vaddr, size) &&
+	       GetGpuResources().GetBufferCache().WouldFlushRead(vaddr, size);
+}
+
 bool CanCopyGpuWord(uint64_t vaddr) {
 	return g_gpu_resources != nullptr && Graphics::GuestGpu::IsGpuThread() &&
 	       GetGpuResources().GetBufferCache().CanCopyGpuWord(vaddr);

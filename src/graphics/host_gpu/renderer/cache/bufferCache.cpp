@@ -580,6 +580,7 @@ void BufferCache::DownloadParts(std::vector<DownloadPart>& parts, uint64_t total
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);
 	}
+	CommitEarlyProducer();
 	ScopedMicros copy_timer(Counter::RbCopyUs);
 	publish();
 }
@@ -635,6 +636,7 @@ void BufferCache::RefreshEarlySubmit() {
 
 void BufferCache::LearnProducer(uint64_t begin, uint64_t end, bool device_address) {
 	uint64_t producer = 0;
+	uint32_t ordinal  = 0;
 	if (device_address) {
 		producer = m_address_writer;
 	} else if (m_early_tick == m_scheduler.CurrentTick()) {
@@ -646,6 +648,7 @@ void BufferCache::LearnProducer(uint64_t begin, uint64_t end, bool device_addres
 					return;
 				}
 				producer = it->program;
+				ordinal  = it->ordinal;
 				break;
 			}
 		}
@@ -654,17 +657,30 @@ void BufferCache::LearnProducer(uint64_t begin, uint64_t end, bool device_addres
 		m_early_unknown++;
 		return;
 	}
+	// Learned only if the wait that follows costs more than 1 ms (CommitEarlyProducer).
+	m_early_candidate       = {producer, m_early_readbacks, ordinal};
+	m_early_candidate_start = std::chrono::steady_clock::now();
+}
+
+void BufferCache::CommitEarlyProducer() {
+	if (m_early_candidate.program == 0) {
+		return;
+	}
+	const auto candidate = std::exchange(m_early_candidate, {});
+	if (std::chrono::steady_clock::now() - m_early_candidate_start < std::chrono::milliseconds(1)) {
+		return;
+	}
 	m_early_learned++;
-	for (auto& [program, last]: m_early_programs) {
-		if (program == producer) {
-			last = m_early_readbacks;
+	for (auto& entry: m_early_programs) {
+		if (entry.program == candidate.program) {
+			entry = candidate;
 			return;
 		}
 	}
-	if (m_early_programs.size() >= 64) {
-		m_early_programs.erase(std::ranges::min_element(m_early_programs, {}, &std::pair<uint64_t, uint64_t>::second));
+	if (m_early_programs.size() >= 16) {
+		m_early_programs.erase(std::ranges::min_element(m_early_programs, {}, &EarlyProducer::last));
 	}
-	m_early_programs.emplace_back(producer, m_early_readbacks);
+	m_early_programs.push_back(candidate);
 }
 
 void BufferCache::RecordPendingWrites() {
@@ -679,14 +695,22 @@ void BufferCache::RecordPendingWrites() {
 		if (m_address_writes_pending) {
 			m_address_writer = m_writer_program;
 		}
+		const int frame = m_scheduler.Context().GetGpu().GetFrameNum();
+		if (frame != m_early_frame) {
+			m_early_frame = frame;
+			m_early_counts.clear();
+		}
+		const uint32_t ordinal = m_writer_program != 0 ? ++m_early_counts[m_writer_program] : 0u;
 		if (m_writer_program != 0 && m_early_writes.size() < 65536) {
-			m_pending_writes.ForEach([this](uint64_t begin, uint64_t end) {
-				m_early_writes.push_back({begin, end, m_writer_program, m_early_op});
+			m_pending_writes.ForEach([this, ordinal](uint64_t begin, uint64_t end) {
+				m_early_writes.push_back({begin, end, m_writer_program, m_early_op, ordinal});
 			});
 		}
 		if (m_writer_program != 0) {
-			for (const auto& [program, last]: m_early_programs) {
-				if (program == m_writer_program && m_early_readbacks - last < 512) {
+			// Once per frame per producer: after the dispatch whose writes stalled a reader before.
+			for (const auto& entry: m_early_programs) {
+				if (entry.program == m_writer_program && entry.ordinal == ordinal &&
+				    m_early_readbacks - entry.last < 512) {
 					m_early_flush = true;
 					break;
 				}
@@ -2606,6 +2630,12 @@ void BufferCache::RecordGpuWordChecks(std::span<const GpuWordCopy> copies,
 		m_word_checks_pending.push_back({slot, expected[i], tick, copies[i].address});
 	}
 	RecordGpuWordCopies(m_word_checks->Handle(), slots);
+}
+
+bool BufferCache::WouldFlushRead(uint64_t vaddr, uint64_t size) {
+	return HasGpuDirtyBytes(vaddr, size) &&
+	       (HasUnsubmittedWrite(vaddr, size) || m_address_writes_pending ||
+	        m_address_write_tick == m_scheduler.CurrentTick());
 }
 
 uint64_t BufferCache::PollGpuWordChecks(uint64_t* checked) {
