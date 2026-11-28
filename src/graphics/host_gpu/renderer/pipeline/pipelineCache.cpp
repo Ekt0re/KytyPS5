@@ -1902,6 +1902,10 @@ PipelineCache::PipelineCache(GraphicContext& graphics,
       m_translators(TranslatorThreads()) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
+	if (CreateStats::Enabled()) {
+		// A periodic line on PerfSummary's interval, while its reporter runs.
+		CreateStats::RegisterPeriodicLine();
+	}
 	{
 		const Common::CompilePause::Scope compile_pause;
 		WarmUp(shader_store);

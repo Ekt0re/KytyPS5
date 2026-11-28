@@ -2,6 +2,7 @@
 
 #include "common/faultStats.h"
 #include "common/frameHoles.h"
+#include "common/reportLines.h"
 
 #include <array>
 #include <chrono>
@@ -351,6 +352,10 @@ void Print(const char* tag, const Sample& from, const Sample& to) {
 		const auto used  = FaultStats::g_hot_blocks.TakeTop(blocks, dropped);
 		const auto hot   = Detail::FormatFaultHotLine(blocks.data(), used, dropped);
 		std::fputs(hot.c_str(), stdout);
+	}
+	// Lines other subsystems registered for this interval (Common::ReportLines).
+	if (const auto lines = ReportLines::Collect(); !lines.empty()) {
+		std::fputs(lines.c_str(), stdout);
 	}
 	if (Detail::g_frame_holes.load(std::memory_order_relaxed)) {
 		std::deque<std::string> pending;

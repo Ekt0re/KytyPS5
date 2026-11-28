@@ -7,6 +7,8 @@
 // under 10 ms with valid cache-hit feedback; a compile shows seconds each. Header-only with a pure
 // Line(const Totals&) seam so the arithmetic can be unit-tested without a device.
 
+#include "common/reportLines.h"
+
 #include <array>
 #include <atomic>
 #include <cinttypes>
@@ -39,8 +41,11 @@ struct Kind {
 	std::atomic<uint64_t>                      wall_us {0};
 	std::atomic<uint64_t>                      driver_ns {0}; // The driver's own figure, when given.
 	std::atomic<uint64_t>                      max_us {0};
-	std::atomic<uint64_t>                      feedback_valid {0};
-	std::atomic<uint64_t>                      cache_hits {0}; // Of those with valid feedback.
+	std::atomic<uint64_t>                      cache_calls {0};  // Calls that passed a VkPipelineCache.
+	std::atomic<uint64_t>                      binary_calls {0}; // Calls through the binary store
+	                                                             // (no cache: binaries or capture).
+	std::atomic<uint64_t>                      feedback_valid {0}; // Of the cache calls.
+	std::atomic<uint64_t>                      cache_hits {0};     // Of those with valid feedback.
 	std::array<std::atomic<uint64_t>, BucketCount> buckets {};
 };
 
@@ -65,14 +70,17 @@ inline void Enter(Totals& totals) {
 	}
 }
 
+// `via_cache` is whether the call passed a VkPipelineCache. Only those calls can be cache hits,
+// so only they enter the cache-hit denominator; the others are counted as binary-store calls.
 inline void Leave(Totals& totals, Kind& kind, uint64_t wall_us, bool feedback_valid,
-                  bool cache_hit, uint64_t driver_ns) {
+                  bool cache_hit, uint64_t driver_ns, bool via_cache = true) {
 	totals.in_driver.fetch_sub(1, std::memory_order_relaxed);
 	kind.count.fetch_add(1, std::memory_order_relaxed);
 	kind.wall_us.fetch_add(wall_us, std::memory_order_relaxed);
 	kind.driver_ns.fetch_add(driver_ns, std::memory_order_relaxed);
 	kind.buckets[Bucket(wall_us)].fetch_add(1, std::memory_order_relaxed);
-	if (feedback_valid) {
+	(via_cache ? kind.cache_calls : kind.binary_calls).fetch_add(1, std::memory_order_relaxed);
+	if (via_cache && feedback_valid) {
 		kind.feedback_valid.fetch_add(1, std::memory_order_relaxed);
 		kind.cache_hits.fetch_add(cache_hit ? 1u : 0u, std::memory_order_relaxed);
 	}
@@ -87,12 +95,13 @@ inline void Leave(Totals& totals, Kind& kind, uint64_t wall_us, bool feedback_va
 	std::snprintf(text, sizeof(text),
 	              "%s n=%" PRIu64 " wall=%" PRIu64 "ms driver=%" PRIu64 "ms max=%" PRIu64
 	              "ms cache-hit=%" PRIu64 "/%" PRIu64 " <10ms=%" PRIu64 " <100ms=%" PRIu64
-	              " <1s=%" PRIu64 " <10s=%" PRIu64 " >=10s=%" PRIu64,
+	              " <1s=%" PRIu64 " <10s=%" PRIu64 " >=10s=%" PRIu64 " cache-calls=%" PRIu64
+	              " binary-calls=%" PRIu64,
 	              name, kind.count.load(), kind.wall_us.load() / 1000u,
 	              kind.driver_ns.load() / 1'000'000u, kind.max_us.load() / 1000u,
 	              kind.cache_hits.load(), kind.feedback_valid.load(), kind.buckets[0].load(),
 	              kind.buckets[1].load(), kind.buckets[2].load(), kind.buckets[3].load(),
-	              kind.buckets[4].load());
+	              kind.buckets[4].load(), kind.cache_calls.load(), kind.binary_calls.load());
 	return text;
 }
 
@@ -101,6 +110,11 @@ inline void Leave(Totals& totals, Kind& kind, uint64_t wall_us, bool feedback_va
 	       KindText("gfx", totals.graphics) + "; in-driver now=" +
 	       std::to_string(totals.in_driver.load()) + " peak=" +
 	       std::to_string(totals.peak_in_driver.load());
+}
+
+// The periodic line: PerfSummary's reporter prints it every interval (no thread of its own).
+inline bool RegisterPeriodicLine() {
+	return Common::ReportLines::Register([]() -> std::string { return Line(); });
 }
 
 } // namespace Libs::Graphics::CreateStats
