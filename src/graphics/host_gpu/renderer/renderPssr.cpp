@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -99,6 +100,27 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		        descriptor.Type() == Prospero::ImageType::kColor2DArray) &&
 		       descriptor.TileMode() != Prospero::TileMode::kDepth;
 	};
+	const auto valid = is_2d(input_descriptor) && is_2d(output_descriptor) &&
+	                   Pssr::IsColorFormat(input_descriptor.Format()) &&
+	                   output_descriptor.Format() == Prospero::BufferFormat::k11_11_10Float &&
+	                   output_descriptor.TileMode() == Prospero::TileMode::kStandard256B &&
+	                   output_descriptor.BaseLevel() == 0 && output_descriptor.LastLevel() == 0 &&
+	                   output_descriptor.MaxMip() == 0 && output_descriptor.BaseArray5() == 0 &&
+	                   output_descriptor.Depth() == 0 && request.width != 0 && request.height != 0;
+	if (!valid) {
+		const auto dump = [](const char* name, const ShaderTextureResource& d, const uint32_t* words) {
+			LOGF("pssr %s descriptor: type=%u format=%u tile=%u base=%u last=%u maxmip=%u "
+			     "array5=%u depth=%u w5=%u h5=%u words=[%08x %08x %08x %08x %08x %08x %08x %08x]\n",
+			     name, static_cast<uint32_t>(d.Type()), static_cast<uint32_t>(d.Format()),
+			     static_cast<uint32_t>(d.TileMode()), d.BaseLevel(), d.LastLevel(), d.MaxMip(),
+			     d.BaseArray5(), d.Depth(), d.Width5(), d.Height5(), words[0], words[1], words[2],
+			     words[3], words[4], words[5], words[6], words[7]);
+		};
+		dump("input", input_descriptor, request.input);
+		dump("output", output_descriptor, request.output);
+		LOGF("pssr request: width=%u height=%u flags=%x x=%u y=%u\n", request.width,
+		     request.height, request.flags, request.x, request.y);
+	}
 	EXIT_IF(!is_2d(input_descriptor) || !is_2d(output_descriptor) ||
 	        !Pssr::IsColorFormat(input_descriptor.Format()) ||
 	        output_descriptor.Format() != Prospero::BufferFormat::k11_11_10Float ||

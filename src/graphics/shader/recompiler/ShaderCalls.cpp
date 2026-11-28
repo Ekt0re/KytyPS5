@@ -22,15 +22,45 @@
 
 namespace Libs::Graphics::ShaderRecompiler {
 
+static uint8_t CallTargetFloatMode(const CompileOptions& options) {
+	switch (options.stage) {
+		case ShaderType::Vertex:
+		case ShaderType::Local:
+		case ShaderType::TessellationControl:
+		case ShaderType::TessellationEvaluation:
+		case ShaderType::Mesh: return options.input_info.vertex->float_mode;
+		case ShaderType::Pixel: return options.input_info.pixel->float_mode;
+		case ShaderType::Compute: return options.input_info.compute->float_mode;
+		default:
+			EXIT("shader call targets have unsupported stage %u",
+			     static_cast<uint32_t>(options.stage));
+	}
+}
+
 void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 	using namespace IR;
-	EXIT_NOT_IMPLEMENTED(options.stage != ShaderType::Compute);
 	source.wave_size = options.wave_size;
 	for (uint32_t i = 0; i < source.decoded.instructions.size(); ++i) {
 		if (source.decoded.instructions[i].opcode != Decoder::Opcode::S_SWAPPC_B64) continue;
 		source.calls.push_back({.instruction = i});
 	}
 	const auto graph = CFG::BuildGraph(source.decoded);
+	// Call sites in code no CFG block covers are unreachable — regions entered only through
+	// debugger branches never become blocks. They are never translated, so drop them before
+	// linking and neutralize their S_SWAPPC_B64 for the translated-program check.
+	std::erase_if(source.calls, [&](ShaderSource::Call& site) {
+		const bool covered = std::ranges::any_of(graph.blocks, [&](const CFG::BasicBlock& block) {
+			return block.inst_begin <= site.instruction && site.instruction < block.inst_end;
+		});
+		if (!covered) {
+			source.decoded.instructions[site.instruction].opcode = Decoder::Opcode::S_NOP;
+		}
+		return !covered;
+	});
+	if (source.calls.empty()) {
+		source.decoded.has_swap_pc = false;
+		return;
+	}
 	Program query;
 	query.stage = options.stage;
 	query.user_data_base = options.user_data_base;
@@ -79,7 +109,7 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 		if (inserted) {
 			Block translated;
 			Frontend::Translator translator(query, &translated, 1u, Frontend::NoLaneSpills,
-			    options.input_info.compute->float_mode);
+			    CallTargetFloatMode(options));
 			translator.TranslateInstruction(source.decoded.instructions[index]);
 			for (const auto& inst: translated) {
 				uint32_t destination = UINT32_MAX;

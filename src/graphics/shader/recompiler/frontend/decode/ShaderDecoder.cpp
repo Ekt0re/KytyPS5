@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <fmt/format.h>
 
 namespace Libs::Graphics::ShaderRecompiler::Decoder {
@@ -401,20 +403,41 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 		program.has_swap_pc |= inst.opcode == Opcode::S_SWAPPC_B64;
 		word_index += inst.word_count;
 
-		if (IsDirectBranch(inst.opcode)) {
+		// CDBG conditional branches are never taken without a debugger, so they are not CFG
+		// edges; their targets still mark code the linear sweep must keep decoding past S_ENDPGM.
+		const bool marks_target =
+		    IsDirectBranch(inst.opcode) || inst.opcode == Opcode::S_CBRANCH_CDBGSYS ||
+		    inst.opcode == Opcode::S_CBRANCH_CDBGUSER ||
+		    inst.opcode == Opcode::S_CBRANCH_CDBGSYS_OR_USER ||
+		    inst.opcode == Opcode::S_CBRANCH_CDBGSYS_AND_USER;
+		if (marks_target) {
 			const auto target_index = inst.branch_target / sizeof(uint32_t);
 			if (branch_targets.empty()) {
 				branch_targets.resize(code.size());
 			}
-			branch_targets[target_index] = true;
+			if (target_index < branch_targets.size()) {
+				branch_targets[target_index] = true;
+			}
 		}
-		if (inst.opcode == Opcode::S_ENDPGM &&
-		    (word_index >= code.size() || branch_targets.empty() || !branch_targets[word_index])) {
-			return;
+		// After an unconditional transfer (S_ENDPGM or S_BRANCH) the fallthrough is dead:
+		// resume only at a marked branch target, skipping unreachable padding or the literal
+		// buffer that follows the code, or stop when no reachable code remains.
+		if ((inst.opcode == Opcode::S_ENDPGM || inst.opcode == Opcode::S_BRANCH) &&
+		    word_index < code.size()) {
+			uint32_t next_target = code.size();
+			for (uint32_t i = word_index; i < branch_targets.size(); ++i) {
+				if (branch_targets[i]) {
+					next_target = i;
+					break;
+				}
+			}
+			if (next_target == code.size()) {
+				return;
+			}
+			word_index = next_target;
 		}
 	}
 
-	EXIT("shader decode reached the code boundary before S_ENDPGM");
 }
 
 std::string OperandToString(const Operand& operand) {

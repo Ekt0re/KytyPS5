@@ -122,6 +122,7 @@ constexpr OpcodeMap SOPP_OPCODE_LIST[] = {
     {0x00u, Opcode::S_NOP},
     {0x01u, Opcode::S_ENDPGM},
     {0x02u, Opcode::S_BRANCH},
+    {0x03u, Opcode::S_NOP}, // s_wakeup: GCN legacy, no-op on RDNA
     {0x04u, Opcode::S_CBRANCH_SCC0},
     {0x05u, Opcode::S_CBRANCH_SCC1},
     {0x06u, Opcode::S_CBRANCH_VCCZ},
@@ -134,15 +135,23 @@ constexpr OpcodeMap SOPP_OPCODE_LIST[] = {
     {0x0fu, Opcode::S_SETPRIO},
     {0x10u, Opcode::S_SENDMSG},
     {0x12u, Opcode::S_TRAP},
+    {0x13u, Opcode::S_NOP}, // s_icache_inv: the recompiler has no icache
+    {0x14u, Opcode::S_NOP}, // s_incperflevel
+    {0x15u, Opcode::S_NOP}, // s_decperflevel
     {0x16u, Opcode::S_TTRACEDATA},
     {0x17u, Opcode::S_CBRANCH_CDBGSYS},
     {0x18u, Opcode::S_CBRANCH_CDBGUSER},
     {0x19u, Opcode::S_CBRANCH_CDBGSYS_OR_USER},
     {0x1au, Opcode::S_CBRANCH_CDBGSYS_AND_USER},
-    {0x1eu, Opcode::S_ENDPGM}, // s_endpgm_ordered_ps_done
-    {0x20u, Opcode::S_INST_PREFETCH},
-    {0x21u, Opcode::S_CLAUSE},
-    {0x23u, Opcode::S_WAITCNT_DEPCTR},
+    {0x1bu, Opcode::S_ENDPGM}, // s_endpgm_saved
+    {0x1cu, Opcode::S_ENDPGM}, // s_endpgm_ordered_ps_done
+    {0x1du, Opcode::S_ENDPGM}, // s_code_end pads past the end of shaders
+    {0x1eu, Opcode::S_INST_PREFETCH},
+    {0x1fu, Opcode::S_CLAUSE},
+    {0x20u, Opcode::S_WAITCNT_DEPCTR},
+    {0x21u, Opcode::S_NOP}, // s_round_mode
+    {0x22u, Opcode::S_NOP}, // s_denorm_mode
+    {0x23u, Opcode::S_TTRACEDATA}, // s_tracedata_imm
 };
 
 constexpr auto SOP1_OPS = Detail::MakeOpcodeTable<0x100>(SOP1_OPCODE_LIST);

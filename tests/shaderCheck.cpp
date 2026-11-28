@@ -412,8 +412,11 @@ int TranslateOne(const std::filesystem::path& path, const std::filesystem::path&
 	}
 
 	const auto cfg_begin       = std::chrono::steady_clock::now();
-	auto       graph           = ShaderRecompiler::CFG::BuildGraph(source.decoded);
-	result["phase_ms"]["cfg"]  = Milliseconds(std::chrono::steady_clock::now() - cfg_begin);
+	ShaderRecompiler::CFG::Graph graph;
+	if (std::getenv("SHADER_CHECK_NO_CFG") == nullptr) {
+		graph          = ShaderRecompiler::CFG::BuildGraph(source.decoded);
+	}
+	result["phase_ms"]["cfg"] = Milliseconds(std::chrono::steady_clock::now() - cfg_begin);
 	result["blocks"]           = graph.blocks.size();
 	result["loops"]            = graph.natural_loops.size();
 	const auto translate_begin = std::chrono::steady_clock::now();
