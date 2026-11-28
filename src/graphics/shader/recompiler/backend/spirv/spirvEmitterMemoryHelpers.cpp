@@ -83,7 +83,8 @@ uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_
 uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,
                                    uint32_t search_iterations, uint32_t default_resource) {
 	auto mapping = ConstantU32(state, IR::IndirectBufferMappingOffset(mapping_offset));
-	if (IR::IsIndirectBufferRuntimeTable(mapping_offset)) {
+	const bool runtime_table = IR::IsIndirectBufferRuntimeTable(mapping_offset);
+	if (runtime_table) {
 		mapping = EmitAddU32(state, mapping, ConstantU32(state, 3u));
 	}
 	const auto count = LoadFlattenedSrt(state, mapping);
@@ -92,8 +93,10 @@ uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t m
 		                          ConstantU32(state, 2u));
 		const auto valid = Binary(state, spv::OpULessThan, TypeBool(state), index, count);
 		const auto safe = Select(state, TypeU32(state), valid, index, ConstantU32(state, 0u));
-		const auto entry = Binary(state, spv::OpIAdd, TypeU32(state), safe,
-		                          EmitAddU32(state, mapping, ConstantU32(state, 1u)));
+		const uint32_t entry_offset = runtime_table
+		    ? EmitAddU32(state, mapping, ConstantU32(state, 1u))
+		    : ConstantU32(state, IR::IndirectBufferMappingOffset(mapping_offset) + 1u);
+		const auto entry = Binary(state, spv::OpIAdd, TypeU32(state), safe, entry_offset);
 		return Select(state, TypeU32(state), valid, LoadFlattenedSrt(state, entry),
 		              ConstantU32(state, default_resource));
 	}
