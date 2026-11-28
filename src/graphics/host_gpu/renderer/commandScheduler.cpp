@@ -652,10 +652,11 @@ uint64_t CommandScheduler::SubmitWith(SubmitInfo submit, const DetachedPrefix* p
 	buffers.reserve(m_segments.size() + 1);
 	for (const auto& segment: m_segments) {
 		segment.tail(segment.buffer);
-		host_barrier(segment.buffer);
 		buffers.push_back(segment.buffer);
 	}
 	m_segments.clear();
+	// One host-read barrier per submission is enough: it covers every segment's writes once
+	// they are ordered above, instead of one barrier per (often empty) segment.
 	host_barrier(m_command.m_buffer);
 	buffers.push_back(m_command.m_buffer);
 	m_command.m_barriers.Reset();
