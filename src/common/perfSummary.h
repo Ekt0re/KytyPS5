@@ -225,6 +225,11 @@ enum class Counter {
 	LaHelperSwitches,    // Involuntary context switches of helpers while resolving (Linux).
 	LaHelperSegv,        // Walker loads of walks ahead served by the exception handler (a fault each).
 	LaSkippedFaulting,   // Programs a helper stopped walking ahead because their walks fault.
+	LaGenUnchanged, // Revalidations page generations vouched for (no byte compare).
+	LaGenChanged,   // ... where a page changed or became unstable (bytes compared).
+	LaGenNone,      // ... of resolutions whose pages were not stable when resolved (bytes compared).
+	LaGenVerified,  // lookahead_gen_verify=1: vouched revalidations compared anyway.
+	LaGenWrong,     // ... whose bytes had changed (or the GPU owned them): must stay 0.
 	Count
 };
 

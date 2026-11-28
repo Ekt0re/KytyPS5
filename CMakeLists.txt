@@ -665,6 +665,13 @@ add_executable(resource_materialization_tests EXCLUDE_FROM_ALL
 target_link_libraries(resource_materialization_tests fmt::fmt xbyak::xbyak xxhash)
 target_include_directories(resource_materialization_tests PRIVATE ${inc_headers})
 
+add_executable(page_generations_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PageGenerationsTests.cpp"
+)
+target_include_directories(page_generations_tests PRIVATE ${inc_headers})
+find_package(Threads REQUIRED)
+target_link_libraries(page_generations_tests Threads::Threads)
+
 add_executable(guest_read_log_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/GuestReadLogTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/guestReadLog.cpp"
@@ -989,6 +996,7 @@ if(BUILD_TESTING)
 	add_test(NAME fault_stats COMMAND $<TARGET_FILE:fault_stats_tests>)
 	add_test(NAME keep_going COMMAND $<TARGET_FILE:keep_going_tests>)
 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
+	add_test(NAME page_generations COMMAND $<TARGET_FILE:page_generations_tests>)
 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
 	add_test(NAME resource_materialization_indirect_formatted_stores
 		COMMAND $<TARGET_FILE:resource_materialization_tests> --indirect-formatted-stores-only)

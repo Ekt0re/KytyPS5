@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/lookahead.h"
 #include "graphics/host_gpu/renderer/pipeline/lookaheadFaults.h"
+#include "graphics/host_gpu/pageGenerations.h"
 
 #include "common/perfSummary.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -146,6 +147,11 @@ uint32_t Lookahead::EnvHelpers() {
 
 Lookahead::Lookahead(Mode mode, Hooks hooks, bool thread, uint32_t helpers):
     m_mode(mode), m_hooks(hooks) {
+	if (mode != Mode::Off && EnvNumber("KYTY_LOOKAHEAD_GENERATIONS", 1u, 0u, 1u) != 0) {
+		PageGenerations::Global().Enable();
+		m_generations_enabled = true;
+		m_generations.store(true, std::memory_order_relaxed);
+	}
 	if (thread && mode != Mode::Off) {
 		const auto count = helpers != 0 ? helpers : EnvHelpers();
 		for (uint32_t index = 0; index < count; ++index) {
@@ -386,6 +392,11 @@ Lookahead::Result Lookahead::Resolve(Helper& helper, const LookaheadJob& job, Re
 	out.heap.clear();
 	out.rows.clear();
 	out.rejects.clear();
+	out.pages.clear();
+	out.generation_epoch = 0;
+	auto&      generations = PageGenerations::Global();
+	const bool vouch       = m_generations.load(std::memory_order_relaxed);
+	const auto epoch       = vouch ? generations.Epoch() : 0; // Before any byte is read.
 	LoggedReader        reader {.hooks = m_hooks, .log = &out.log};
 	PredictingImageHeap heap;
 	heap.owner   = this;
@@ -415,7 +426,12 @@ Lookahead::Result Lookahead::Resolve(Helper& helper, const LookaheadJob& job, Re
 	if (heap.unknown || rows.unknown) return Result::Heap;
 	if (!ok || reader.failed) return Result::Failed;
 	out.log.AddLoads(scratch.loads);
-	return out.log.Finish() ? Result::Ok : Result::Failed;
+	if (!out.log.Finish()) return Result::Failed;
+	if (vouch) {
+		out.log.Pages(out.pages);
+		if (generations.Stable(out.pages, epoch)) out.generation_epoch = epoch;
+	}
+	return Result::Ok;
 }
 
 // Which input of the program's newest job differs from what the command thread walks with: the
@@ -681,9 +697,26 @@ std::unique_ptr<Lookahead::Resolution> Lookahead::Take(const void* program,
 		// Oldest first; a resolution that no longer holds makes way for a newer one of the same
 		// inputs (it read the memory later).
 		while (auto resolution = FindResolution(fingerprint, program, runtime)) {
-			uint64_t   bytes = 0;
-			const auto check = resolution->log.StillValid(memory, bytes);
-			Add(Counter::LaRevalidateBytes, bytes);
+			uint64_t bytes = 0;
+			auto     check = GuestReadLog::Check::Changed;
+			bool     vouched = false;
+			if (resolution->generation_epoch != 0 && m_generations.load(std::memory_order_relaxed)) {
+				vouched = !PageGenerations::Global().ChangedSince(resolution->pages,
+				                                                  resolution->generation_epoch);
+				Add(vouched ? Counter::LaGenUnchanged : Counter::LaGenChanged);
+			} else {
+				Add(Counter::LaGenNone);
+			}
+			if (vouched && !m_generations_verify.load(std::memory_order_relaxed)) {
+				check = GuestReadLog::Check::Valid;
+			} else {
+				check = resolution->log.StillValid(memory, bytes);
+				Add(Counter::LaRevalidateBytes, bytes);
+				if (vouched) {
+					Add(Counter::LaGenVerified);
+					if (check != GuestReadLog::Check::Valid) Add(Counter::LaGenWrong);
+				}
+			}
 			switch (check) {
 				case GuestReadLog::Check::Valid:
 					if (!ReplayHeap(*resolution, runtime)) {
