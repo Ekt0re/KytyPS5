@@ -1521,16 +1521,32 @@ bool WaitForGpu() {
 	const auto deadline = std::chrono::steady_clock::now() +
 	                      std::chrono::milliseconds(EnvNumber("KYTY_REPLAY_WAIT_MS", 20000));
 	StallWatch watch;
+	uint32_t   releases = 0;
 	for (;;) {
 		bool idle = true;
 		for (uint32_t queue = 0; queue < GuestGpu::PacingQueues; queue++) {
 			idle = idle && gpu.CompletedSubmissions(queue) == gpu.AcceptedSubmissions(queue);
 		}
 		if (idle) {
+			gpu.SetWaitReleases(0);
 			gpu.WaitForIdle();
 			return true;
 		}
-		if (watch.Stalled() || std::chrono::steady_clock::now() > deadline) return false;
+		if (watch.Stalled()) {
+			// CPU-only replay: queues left polling bytes only the GPU would have written; the
+			// recorded run finished them, so their waits are let go until everything has run.
+			if (Common::NullGpu::Enabled() && releases++ < 4096) {
+				gpu.SetWaitReleases(GuestGpu::PacingQueues);
+				watch = StallWatch();
+				continue;
+			}
+			gpu.SetWaitReleases(0);
+			return false;
+		}
+		if (std::chrono::steady_clock::now() > deadline) {
+			gpu.SetWaitReleases(0);
+			return false;
+		}
 		std::this_thread::sleep_for(std::chrono::microseconds(200));
 	}
 }
@@ -2152,13 +2168,17 @@ void RunReplay(const ReplayOptions& options) {
 							while (gpu.SuspendPointsDone() < suspend_points &&
 							       std::chrono::steady_clock::now() < until) {
 								if (watch.Stalled()) {
+									// The recorded counts lag behind a suspend point: the graphics
+									// queue may run to it (and stops right after it below).
 									pacing.releases++;
+									gpu.SetPacketLimit(0, UINT64_MAX);
 									gpu.SetWaitReleases(GuestGpu::PacingQueues);
 									watch = StallWatch();
 								}
 								std::this_thread::sleep_for(std::chrono::microseconds(50));
 							}
 							gpu.SetWaitReleases(0);
+							if (paced) gpu.SetPacketLimit(0, std::max(gpu.ExecutedPackets(0), pacing.packets[0]));
 							if (gpu.SuspendPointsDone() < suspend_points) {
 								std::printf("[replay] CPU-only: suspend point %" PRIu64 " not reached:\n%s",
 								            suspend_points, gpu.DescribeUnfinished().c_str());
