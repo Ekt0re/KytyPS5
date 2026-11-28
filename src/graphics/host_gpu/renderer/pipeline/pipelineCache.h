@@ -453,6 +453,9 @@ public:
 	void LookaheadExecuting(uint64_t serial) {
 		if (m_lookahead != nullptr) m_lookahead->Executing(serial);
 	}
+	// The same with the user SGPRs (KYTY_PARSE_AHEAD=feed).
+	void LookaheadComputeInfo(const HW::ComputeShaderInfo& info, uint32_t dispatch_initiator,
+	                          bool async_compute, const uint32_t* groups, uint64_t indirect_args);
 	[[nodiscard]] bool LookaheadActive() const {
 		return m_lookahead != nullptr && m_lookahead->Active();
 	}
