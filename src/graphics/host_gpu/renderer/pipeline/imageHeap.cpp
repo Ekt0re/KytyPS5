@@ -88,25 +88,26 @@ bool RangedDiscovery() {
 // KYTY_HEAP_DCC_FAST=1, or the runtime toggle heap_dcc_fast (a line in the toggle file overrides
 // the environment): discovery decides the metadata elements the resolve cache kept last time from
 // their list entries alone, without touching the element, its image or its preparation, while
-// nothing they depend on changed (see Rebind). Off by default until measured.
+// nothing they depend on changed (see Rebind). On by default; KYTY_HEAP_DCC_FAST=0 turns it off
+// (world A/B db_ab3: the metadata pass 11.1 -> 6.7 us per discovery; db_ab2 verify arm: 0 mismatches).
 // KYTY_HEAP_DCC_FAST_VERIFY=1, or the toggle heap_dcc_verify: every element the fast pass keeps is
 // also checked as the full pass would (element state, image, access stamp); disagreements are
 // counted (heap_dcc_fast_mismatch), the first ones logged, and the element takes the full pass.
 // The toggles are read every 64th call.
-// KYTY_HEAP_PROBE_SKIP=1, or the toggle heap_probe_skip: a probe in a view's changed range whose
+// KYTY_HEAP_PROBE_SKIP (on by default; =0 turns it off), or the toggle heap_probe_skip: a probe in a view's changed range whose
 // descriptor words equal the key of the live element its slot already selects keeps that slot
 // without interning the descriptor again (the intern would find the same element and the assign
 // would change nothing). Verified by the same verify switch: the full lookup must find the slot's
-// element and kind arm.
+// element and kind arm. World A/B db_ab3: 159 -> 48 ns per visited probe, 18 -> 5 ms a frame.
 struct DccFastSwitches {
 	bool fast       = false;
 	bool verify     = false;
 	bool probe_skip = false;
 };
 DccFastSwitches DccFastDiscovery() {
-	static const DccFastSwitches configured {EnvFlag("KYTY_HEAP_DCC_FAST", false),
+	static const DccFastSwitches configured {EnvFlag("KYTY_HEAP_DCC_FAST", true),
 	                                         EnvFlag("KYTY_HEAP_DCC_FAST_VERIFY", false),
-	                                         EnvFlag("KYTY_HEAP_PROBE_SKIP", false)};
+	                                         EnvFlag("KYTY_HEAP_PROBE_SKIP", true)};
 	static DccFastSwitches current = configured;
 	static uint32_t        calls   = 0;
 	if (Common::RuntimeToggles::Enabled() && (calls++ & 63u) == 0u) {
@@ -483,6 +484,7 @@ void ImageHeap::UpdateProbes(View& view, uint64_t begin, uint64_t end) {
 	const uint64_t bytes = view.root.r128 ? 16u : 32u;
 	auto probe = begin < view.first + bytes ? 0u : (begin - view.first - bytes) / view.step + 1u;
 	const auto switches = DccFastDiscovery();
+	const auto started  = std::chrono::steady_clock::now();
 	uint64_t   skipped  = 0;
 	uint64_t   updated  = 0;
 	for (; probe < view.count && view.first + probe * view.step < end; ++probe) {
@@ -495,6 +497,12 @@ void ImageHeap::UpdateProbes(View& view, uint64_t begin, uint64_t end) {
 	}
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::HeapProbesSkipped, skipped);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::HeapProbesUpdated, updated);
+	if (skipped + updated != 0u) {
+		Common::PerfSummary::Add(Common::PerfSummary::Counter::HeapProbeNs,
+		                         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                                   std::chrono::steady_clock::now() - started)
+		                                                   .count()));
+	}
 }
 
 // Whether UpdateProbe would leave the probe's slot as it is: the slot selects a live element whose

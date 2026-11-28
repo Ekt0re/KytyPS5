@@ -196,6 +196,7 @@ enum class Counter {
 	HeapDccFastMismatch, // KYTY_HEAP_DCC_FAST_VERIFY: fast decisions the full check disagreed with.
 	HeapProbesSkipped,  // KYTY_HEAP_PROBE_SKIP: changed-range probes kept without an intern.
 	HeapProbesUpdated,  // Changed-range probes interned again.
+	HeapProbeNs,        // Nanoseconds in ImageHeap::UpdateProbes with probes to visit.
 	Count
 };
 

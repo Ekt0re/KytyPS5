@@ -67,7 +67,7 @@ constexpr std::array<const char*, N> g_names = {
     "la_lookups", "la_hits", "la_miss_none", "la_miss_changed", "la_miss_gpu", "la_miss_unread",
     "la_reval_us", "la_reval_bytes", "la_verified", "la_verify_mismatches",
     "heap_rebind_us", "heap_dcc_fast_kept", "heap_dcc_fast_slow", "heap_dcc_fast_mismatch",
-    "heap_probes_skipped", "heap_probes_updated",
+    "heap_probes_skipped", "heap_probes_updated", "heap_probe_ns",
 };
 
 struct Sample {
