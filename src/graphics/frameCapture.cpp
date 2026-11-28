@@ -1456,14 +1456,24 @@ public:
 		for (uint32_t queue = 0; queue < GuestGpu::PacingQueues; queue++) {
 			progress += gpu.ExecutedPackets(queue) + gpu.CompletedSubmissions(queue);
 		}
-		const auto now = std::chrono::steady_clock::now();
+		const auto now    = std::chrono::steady_clock::now();
+		const auto cpu_ms = Common::PerfSummary::ReadGpuThread().cpu_ms;
 		if (progress != m_progress) {
 			m_progress = progress;
 			m_since    = now;
+			m_cpu_ms   = cpu_ms;
 			return false;
 		}
 		if (now - m_since < std::chrono::seconds(2)) return false;
-		m_since = now;
+		// A thread busy inside one packet (plan decodes, walker compiles in the first pass) is
+		// not stuck: it used most of the 2 s. An idle one retries its queues every 100 ms.
+		if (cpu_ms - m_cpu_ms > 1000.0) {
+			m_since  = now;
+			m_cpu_ms = cpu_ms;
+			return false;
+		}
+		m_since  = now;
+		m_cpu_ms = cpu_ms;
 		if (Fired()++ < 10) {
 			std::printf("[replay] CPU-only watchdog: nothing moved for 2 s, releasing every queue:\n%s",
 			            gpu.DescribeUnfinished().c_str());
@@ -1483,6 +1493,7 @@ public:
 private:
 	uint64_t                              m_progress = UINT64_MAX;
 	std::chrono::steady_clock::time_point m_since    = std::chrono::steady_clock::now();
+	double                                m_cpu_ms   = 0.0;
 	bool                                  m_released = false;
 };
 
