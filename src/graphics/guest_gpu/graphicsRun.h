@@ -102,6 +102,7 @@ private:
 		bool                      blocked         = false;
 		uint32_t                  epoch           = 0;
 		uint64_t                  flip_request_id = 0;
+		uint64_t                  lookahead_serial = 0; // KYTY_LOOKAHEAD: the scan's submission serial.
 	};
 
 	void              Enqueue(Submission submission);
@@ -143,6 +144,7 @@ private:
 	std::array<std::atomic<uint64_t>, QueueCount> m_packet_limit;
 	std::atomic<uint64_t>                         m_parks {0};
 	std::atomic<uint32_t>                         m_epoch {0};
+	std::atomic<uint64_t>                         m_lookahead_serials {0};
 	bool                                          m_counting = true; // GPU thread only
 	std::jthread    m_thread;
 
