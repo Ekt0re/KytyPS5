@@ -176,6 +176,9 @@ public:
 	static constexpr size_t   MaxQueued     = 65536;
 	static constexpr size_t   MaxResolved   = 16384;
 	static constexpr uint64_t MaxLag        = 32768;
+	// Jobs and resolutions this many sequences older than the newest job are dropped (a few
+	// frames: the command thread has passed them, or their inputs never came).
+	static constexpr uint64_t MaxAge        = 65536;
 	// A program with a job this many sequences ago counts as seen (MissInputs).
 	static constexpr uint64_t RecentJobs    = 8192;
 
@@ -215,8 +218,10 @@ private:
 
 	Result Resolve(Helper& helper, const LookaheadJob& job, Resolution& out);
 	void   Run(const std::stop_token& stop, uint32_t index);
-	// Resolutions the command thread passed MaxLag sequences ago; m_table_mutex held.
+	// Stale resolutions, and the oldest while the table is full; m_table_mutex held.
 	size_t PurgePassed();
+	[[nodiscard]] bool Stale(uint64_t sequence) const;
+	void NoteInputDifference(const LookaheadJob& job, const ShaderRecompiler::IR::SrtRuntime& runtime);
 	void   Store(std::unique_ptr<Resolution> resolution, const std::stop_token* stop);
 	void   ResolveOne(Helper& helper, LookaheadJob&& job, const std::stop_token* stop);
 	// Takes the next job a helper should resolve (m_queue_mutex held); false when none is left.
@@ -243,10 +248,9 @@ private:
 	std::condition_variable                  m_job_done;
 	std::deque<LookaheadJob>                 m_queue;
 	std::unordered_map<uint64_t, Pending>    m_pending;      // By fingerprint.
-	std::unordered_map<const void*, uint64_t> m_program_jobs; // Program -> its newest job sequence.
+	std::unordered_map<const void*, LookaheadJob> m_program_jobs; // Program -> its newest job.
 
 	std::mutex              m_table_mutex;
-	std::condition_variable m_table_space;
 	std::unordered_map<uint64_t, std::deque<std::unique_ptr<Resolution>>> m_table;
 	std::deque<std::pair<uint64_t, uint64_t>> m_order; // (fingerprint, sequence), oldest first.
 	size_t                                    m_resolved_count = 0;
