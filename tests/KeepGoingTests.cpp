@@ -33,7 +33,9 @@ TEST(KeepGoing, LedgerFillsToTheCapAndDropsLaterKeys) {
 TEST(KeepGoing, LedgerFindsExistingKeysAtTheCapAndCountsUses) {
 	Ledger ledger;
 	for (uint64_t hash = 1; hash <= Ledger::Capacity; ++hash) {
-		ASSERT_NE(ledger.Add(hash), nullptr);
+		auto* entry = ledger.Add(hash);
+		ASSERT_NE(entry, nullptr);
+		entry->count = 1; // The call site records a first use when it adds a failure.
 	}
 	// A key already in the ledger is still updated when it is full; only new keys are dropped.
 	EXPECT_EQ(ledger.NoteUse(2), 2u);
