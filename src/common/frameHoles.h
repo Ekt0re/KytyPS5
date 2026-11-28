@@ -20,35 +20,32 @@
 
 namespace Common::FrameHoles {
 
+// Only reasons with a real skip point: the renderer translates shaders synchronously (a
+// program that cannot be translated is FailedShader) and a failed driver pipeline create ends the
+// process (ExitPipelineFailure), so neither has a skip to report.
 enum class DrawSkipReason : uint8_t {
-	ShaderBuilding,
 	PipelineBuilding,
 	FailedShader,
-	PipelineFailed,
-	UnsupportedStage,
 	NoTargets,
 	NullShader,
 	RectNoExports,
 	Count,
 };
 
+// Dispatches always wait for their pipeline (GetComputePipeline) and a failed create ends the
+// process, so there is no wait or pipeline-failed skip.
 enum class DispatchSkipReason : uint8_t {
-	Wait,
 	Tainted,
 	Refused,
 	FailedShader,
-	PipelineFailed,
 	NullShader,
 	Count,
 };
 
 [[nodiscard]] constexpr const char* Name(DrawSkipReason reason) noexcept {
 	switch (reason) {
-		case DrawSkipReason::ShaderBuilding: return "shader-building";
 		case DrawSkipReason::PipelineBuilding: return "pipeline-building";
 		case DrawSkipReason::FailedShader: return "failed-shader";
-		case DrawSkipReason::PipelineFailed: return "pipeline-failed";
-		case DrawSkipReason::UnsupportedStage: return "unsupported-stage";
 		case DrawSkipReason::NoTargets: return "no-targets";
 		case DrawSkipReason::NullShader: return "null-shader";
 		case DrawSkipReason::RectNoExports: return "rect-no-exports";
@@ -59,11 +56,9 @@ enum class DispatchSkipReason : uint8_t {
 
 [[nodiscard]] constexpr const char* Name(DispatchSkipReason reason) noexcept {
 	switch (reason) {
-		case DispatchSkipReason::Wait: return "wait";
 		case DispatchSkipReason::Tainted: return "tainted";
 		case DispatchSkipReason::Refused: return "refused";
 		case DispatchSkipReason::FailedShader: return "failed-shader";
-		case DispatchSkipReason::PipelineFailed: return "pipeline-failed";
 		case DispatchSkipReason::NullShader: return "null-shader";
 		case DispatchSkipReason::Count: break;
 	}

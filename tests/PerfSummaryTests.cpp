@@ -65,18 +65,18 @@ TEST(PerfSummaryFrameHoles, LineCountsReasonsAndDistinctTargets) {
 	EXPECT_TRUE(tracker.TakeFrameLine(1).empty());
 	const uint64_t rt_addrs[]  = {0x100010000ull, 0x100020000ull};
 	const uint64_t buf_addrs[] = {0x100020000ull, 0x100030000ull};
-	tracker.RecordDraw(DrawSkipReason::ShaderBuilding, rt_addrs);
+	tracker.RecordDraw(DrawSkipReason::PipelineBuilding, rt_addrs);
 	tracker.RecordDraw(DrawSkipReason::FailedShader, {rt_addrs, 1});
-	tracker.RecordDispatch(DispatchSkipReason::Wait, buf_addrs);
+	tracker.RecordDispatch(DispatchSkipReason::NullShader, buf_addrs);
 	tracker.RecordDispatch(DispatchSkipReason::Tainted, {buf_addrs + 1, 1});
 	tracker.RecordDispatch(DispatchSkipReason::Refused);
 	const auto snapshot = tracker.TakeSnapshot();
 	const auto line     = Detail::FormatFrameHolesLine(42, snapshot);
-	EXPECT_NE(line.find("[frame-holes] frame=42 draws skipped=2 (shader-building=1, "
+	EXPECT_NE(line.find("[frame-holes] frame=42 draws skipped=2 (pipeline-building=1, "
 	                    "failed-shader=1)"),
 	          std::string::npos)
 	    << line;
-	EXPECT_NE(line.find("dispatches skipped=3 (wait=1, tainted=1, refused=1)"), std::string::npos)
+	EXPECT_NE(line.find("dispatches skipped=3 (tainted=1, refused=1, null-shader=1)"), std::string::npos)
 	    << line;
 	EXPECT_NE(line.find("targets affected=3 (0x000100010000, 0x000100020000, 0x000100030000)"),
 	          std::string::npos)

@@ -1700,6 +1700,11 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 			     state.ps_input_info.input_num, sh_ctx.GetPs().ps_regs.data_addr,
 			     sh_ctx.GetVs().es_regs.data_addr, sh_ctx.GetVs().gs_regs.data_addr);
 		}
+		// Enabled() first: the target list is only built when the report is on.
+		if (Common::FrameHoles::Enabled()) {
+			Common::FrameHoles::NoteDrawSkip(Common::FrameHoles::DrawSkipReason::RectNoExports,
+			                                 CollectDrawTargetAddresses(buffer.GetRegisters()));
+		}
 		ResetBindings();
 		return true;
 	}
