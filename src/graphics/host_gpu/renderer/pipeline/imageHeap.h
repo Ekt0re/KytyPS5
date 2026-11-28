@@ -139,6 +139,7 @@ private:
 	void     Drop(Memory& memory);
 	void     UpdateProbes(View& view, uint64_t begin, uint64_t end);
 	void     UpdateProbe(View& view, uint64_t probe);
+	[[nodiscard]] bool ProbeUnchanged(const View& view, uint64_t probe, bool verify);
 	void     Assign(View& view, size_t slot, uint32_t entry);
 	uint32_t Intern(View& view, uint32_t kind, const Key& key);
 	void     Release(uint32_t entry);
@@ -192,6 +193,13 @@ private:
 		uint64_t     metadata_size    = 0;
 	};
 	std::vector<DccEntry>                             m_dcc;
+	// KYTY_HEAP_DCC_FAST: per element, whether its m_dcc entry was last kept by the resolve cache
+	// (Reuse or ReuseImageSet) and the element was not marked or reallocated since. Such an entry
+	// is decided again from its DccEntry fields alone (stamp, ranges) while the texture cache's GC
+	// tick is the one of the last full pass, since keeping it again only repeats that pass's
+	// access stamp on its image.
+	std::vector<uint8_t>                              m_dcc_fast;
+	uint64_t                                          m_dcc_fast_gc_tick = ~uint64_t {0};
 	// The texture preparation of an m_dcc element, kept while its descriptor and the guest
 	// mappings stay the same, so the per-draw retry only looks the texture up again.
 	struct DccPrepared {

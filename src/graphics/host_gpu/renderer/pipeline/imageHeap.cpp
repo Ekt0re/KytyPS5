@@ -85,6 +85,41 @@ bool RangedDiscovery() {
 	return enabled && !full;
 }
 
+// KYTY_HEAP_DCC_FAST=1, or the runtime toggle heap_dcc_fast (a line in the toggle file overrides
+// the environment): discovery decides the metadata elements the resolve cache kept last time from
+// their list entries alone, without touching the element, its image or its preparation, while
+// nothing they depend on changed (see Rebind). Off by default until measured.
+// KYTY_HEAP_DCC_FAST_VERIFY=1, or the toggle heap_dcc_verify: every element the fast pass keeps is
+// also checked as the full pass would (element state, image, access stamp); disagreements are
+// counted (heap_dcc_fast_mismatch), the first ones logged, and the element takes the full pass.
+// The toggles are read every 64th call.
+// KYTY_HEAP_PROBE_SKIP=1, or the toggle heap_probe_skip: a probe in a view's changed range whose
+// descriptor words equal the key of the live element its slot already selects keeps that slot
+// without interning the descriptor again (the intern would find the same element and the assign
+// would change nothing). Verified by the same verify switch: the full lookup must find the slot's
+// element and kind arm.
+struct DccFastSwitches {
+	bool fast       = false;
+	bool verify     = false;
+	bool probe_skip = false;
+};
+DccFastSwitches DccFastDiscovery() {
+	static const DccFastSwitches configured {EnvFlag("KYTY_HEAP_DCC_FAST", false),
+	                                         EnvFlag("KYTY_HEAP_DCC_FAST_VERIFY", false),
+	                                         EnvFlag("KYTY_HEAP_PROBE_SKIP", false)};
+	static DccFastSwitches current = configured;
+	static uint32_t        calls   = 0;
+	if (Common::RuntimeToggles::Enabled() && (calls++ & 63u) == 0u) {
+		const int fast       = Common::RuntimeToggles::Find("heap_dcc_fast");
+		const int verify     = Common::RuntimeToggles::Find("heap_dcc_verify");
+		const int probe_skip = Common::RuntimeToggles::Find("heap_probe_skip");
+		current.fast         = fast < 0 ? configured.fast : fast == 1;
+		current.verify       = verify < 0 ? configured.verify : verify == 1;
+		current.probe_skip   = probe_skip < 0 ? configured.probe_skip : probe_skip == 1;
+	}
+	return current;
+}
+
 // KYTY_HEAP_VERIFY=1: every lookup the guest range saves is made anyway and must find what the
 // element holds; mismatches are counted and the first ones logged.
 bool VerifyDiscovery() {
@@ -447,9 +482,69 @@ void ImageHeap::UpdateProbes(View& view, uint64_t begin, uint64_t end) {
 	// A probe reads its descriptor from first + probe * step.
 	const uint64_t bytes = view.root.r128 ? 16u : 32u;
 	auto probe = begin < view.first + bytes ? 0u : (begin - view.first - bytes) / view.step + 1u;
+	const auto switches = DccFastDiscovery();
+	uint64_t   skipped  = 0;
+	uint64_t   updated  = 0;
 	for (; probe < view.count && view.first + probe * view.step < end; ++probe) {
+		if (switches.probe_skip && ProbeUnchanged(view, probe, switches.verify)) {
+			++skipped;
+			continue;
+		}
+		++updated;
 		UpdateProbe(view, probe);
 	}
+	Common::PerfSummary::Add(Common::PerfSummary::Counter::HeapProbesSkipped, skipped);
+	Common::PerfSummary::Add(Common::PerfSummary::Counter::HeapProbesUpdated, updated);
+}
+
+// Whether UpdateProbe would leave the probe's slot as it is: the slot selects a live element whose
+// key is the probe's descriptor as this view reads it. Such an element is in m_index (Mark is the
+// only way out of it) and was interned through this view's root, so UpdateProbe would find no
+// buried word (Repoint nulls those slots), compute the same kind and depth view, intern the same
+// element under the same arm, and Assign the entry the slot already holds.
+bool ImageHeap::ProbeUnchanged(const View& view, uint64_t probe, bool verify) {
+	const auto& words  = view.memory.words;
+	const auto  offset = static_cast<uint32_t>((view.first + probe * view.step) / 4u);
+	const auto  entry  = view.slots[offset];
+	const auto  index  = entry & ElementMask;
+	if (index == 0u || index >= m_elements.size()) return false;
+	const auto& element = m_elements[index];
+	if (element.state != State::Live || element.refs == 0u || element.key.r128 != view.root.r128 ||
+	    element.key.dimension != view.root.dimension || element.key.value.dword_count != 8u) {
+		return false;
+	}
+	const size_t count = std::min<size_t>(view.root.r128 ? 4u : 8u, words.size() - offset);
+	if (!std::equal(words.begin() + offset, words.begin() + offset + count,
+	                element.key.value.dwords.begin()) ||
+	    !std::all_of(element.key.value.dwords.begin() + count, element.key.value.dwords.end(),
+	                 [](uint32_t word) { return word == 0u; })) {
+		return false;
+	}
+	if (verify) {
+		// What UpdateProbe would compute, without its effects.
+		Key key {.value = {.dword_count = 8u}, .dimension = view.root.dimension, .r128 = view.root.r128};
+		std::copy_n(words.begin() + offset, count, key.value.dwords.begin());
+		const auto kind   = IR::ImageHeapKind(view.root, key.value);
+		const auto format = DecodeNativeDescriptor<ShaderTextureResource>(key.value).Format();
+		key.depth_view    = SampledDepthCompareFormat(format, view.root.depth_compare).has_value();
+		const auto found  = m_index.find(key);
+		const auto arm    = static_cast<uint32_t>(std::ranges::find(view.kind_keys, kind) -
+		                                          view.kind_keys.begin());
+		const bool dead   = view.memory.dead.contains(offset);
+		if (kind == 0u || dead || found == m_index.end() || found->second != index ||
+		    (arm << IR::ImageHeapKindShift | index) != entry) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+				LOGF("ImageHeap: KYTY_HEAP_DCC_FAST_VERIFY: probe slot %u entry 0x%08x kind %u dead %d "
+				     "found %d\n",
+				     offset, entry, kind, dead ? 1 : 0,
+				     found == m_index.end() ? -1 : static_cast<int>(found->second));
+			}
+			Common::PerfSummary::Add(Common::PerfSummary::Counter::HeapDccFastMismatch);
+			return false;
+		}
+	}
+	return true;
 }
 
 void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
@@ -560,6 +655,7 @@ void ImageHeap::Retire() {
 void ImageHeap::Mark(uint32_t index, State state) {
 	auto& element = m_elements[index];
 	element.state = state;
+	if (index < m_dcc_fast.size()) m_dcc_fast[index] = 0u;
 	if (element.refs != 0u) m_marked.push_back(index);
 	if (const auto found = m_index.find(element.key);
 	    found != m_index.end() && found->second == index) {
@@ -682,6 +778,7 @@ uint32_t ImageHeap::Allocate() {
 	const auto index = m_free.back();
 	m_free.pop_back();
 	m_elements[index] = {};
+	if (index < m_dcc_fast.size()) m_dcc_fast[index] = 0u;
 	if (index < m_users.size()) m_users[index].clear();
 	return index;
 }
@@ -728,6 +825,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
 	namespace Perf = Common::PerfSummary;
 	Perf::Add(Perf::Counter::HeapRebinds);
+	const auto rebind_start = std::chrono::steady_clock::now();
 	auto&      textures = m_context.GetTextureCache();
 	const bool ranged   = RangedDiscovery();
 	const bool verify   = VerifyDiscovery();
@@ -847,7 +945,11 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				} else {
 					g_stats.Add(HeapStats::DccReuse);
 				}
-				if (!(moved || remapped) || !verify) return false;
+				if (!(moved || remapped) || !verify) {
+					if (index >= m_dcc_fast.size()) m_dcc_fast.resize(m_elements.size(), 0u);
+					m_dcc_fast[index] = 1u;
+					return false;
+				}
 			} else if (!counted) {
 				counted = true;
 				g_stats.Add(HeapStats::DccClearKeys);
@@ -901,9 +1003,83 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		m_dcc_prepared.erase(index);
 		return true;
 	};
-	{
+	// The fast pass (KYTY_HEAP_DCC_FAST): an entry kept by the resolve cache in an earlier pass,
+	// whose element was neither marked nor reallocated since (m_dcc_fast), is kept again when the
+	// full pass would keep it, judged from the entry alone: the same mapping generation, no
+	// image set change at its data since its stamp (the stamp is carried as Carry would), and
+	// either the clear keys' draw window and tick of its stamp or no GPU-written block in its
+	// metadata (Reuse, ReuseImageSet). Their only effect, the image's access stamp, already holds
+	// the texture cache's GC tick if the last full pass ran in it. Anything else, and every entry
+	// in the first pass of a GC tick, takes the full pass.
+	const auto switches = DccFastDiscovery();
+	const bool fast     = switches.fast && ranged && !verify &&
+	                  m_dcc_fast_gc_tick == textures.m_gc_tick;
+	uint64_t   fast_kept = 0;
+	uint64_t   fast_slow = 0;
+	if (fast) {
+		const bool verify_fast = switches.verify;
+		const auto generation  = m_context.MappingGeneration();
+		const auto epoch       = resolve_cache.Epoch();
+		const auto window      = buffers.DrawWindow();
+		const auto tick        = m_context.GetCommandScheduler().CurrentTick();
+		uint64_t   mismatches  = 0;
+		const auto fast_keep   = [&](DccEntry& entry) {
+			if (entry.index >= m_dcc_fast.size() || m_dcc_fast[entry.index] == 0u ||
+			    !entry.prepared || entry.generation != generation || entry.stamp.epoch == 0u) {
+				return false;
+			}
+			const bool moved = entry.stamp.epoch != epoch;
+			if (moved &&
+			    resolve_cache.ChangedSince(entry.stamp.epoch, entry.data_address, entry.data_size)) {
+				return false;
+			}
+			const bool keys_hold = !entry.stamp.clear_keys ||
+			                       (entry.stamp.window == window && entry.stamp.tick == tick);
+			if (!keys_hold && entry.metadata_size != 0u &&
+			    buffers.IsRegionGpuModified(entry.metadata_address, entry.metadata_size)) {
+				return false;
+			}
+			if (verify_fast) {
+				const auto& element = m_elements[entry.index];
+				const auto* image   = element.image ? textures.m_slot_images.try_get(element.image)
+				                                    : nullptr;
+				if (element.state != State::Live || image == nullptr ||
+				    image->tick_accessed_last != textures.m_gc_tick) {
+					if (mismatches++ < 16u) {
+						LOGF("ImageHeap: KYTY_HEAP_DCC_FAST_VERIFY: element %u state=%u image=%u "
+						     "tick=%" PRIu64 "/%" PRIu64 "\n",
+						     entry.index, static_cast<uint32_t>(element.state),
+						     static_cast<uint32_t>(image != nullptr),
+						     image != nullptr ? image->tick_accessed_last : 0u, textures.m_gc_tick);
+					}
+					m_dcc_fast[entry.index] = 0u;
+					return false;
+				}
+			}
+			if (moved) {
+				entry.stamp.epoch = epoch;
+				++carried;
+			} else {
+				g_stats.Add(HeapStats::DccReuse);
+			}
+			g_stats.Add(HeapStats::DccElements);
+			return true;
+		};
+		std::erase_if(m_dcc, [&](DccEntry& entry) {
+			if (fast_keep(entry)) {
+				++fast_kept;
+				return false;
+			}
+			++fast_slow;
+			return retry_dcc(entry);
+		});
+		if (mismatches != 0u) Perf::Add(Perf::Counter::HeapDccFastMismatch, mismatches);
+	} else {
 		std::erase_if(m_dcc, retry_dcc);
+		m_dcc_fast_gc_tick = textures.m_gc_tick;
 	}
+	Perf::Add(Perf::Counter::HeapDccFastKept, fast_kept);
+	Perf::Add(Perf::Counter::HeapDccFastSlow, fast_slow);
 	g_stats.Lap(HeapStats::THeld);
 	// Held elements retry once an image is created, such as a render target of their extent:
 	// those whose guest range saw an image registered or unregistered, or lost a heap reference
@@ -1011,6 +1187,10 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	if (lookups == 0u && !had_work && !stale) g_stats.Add(HeapStats::Idle);
 	g_stats.Lap(HeapStats::TChanges);
 	g_stats.Report(resolve_cache.Epoch());
+	Perf::Add(Perf::Counter::HeapRebindUs,
+	          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+	                                    std::chrono::steady_clock::now() - rebind_start)
+	                                    .count()));
 }
 
 void ImageHeap::WriteDescriptors() {

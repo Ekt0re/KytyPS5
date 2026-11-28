@@ -189,6 +189,13 @@ enum class Counter {
 	LaRevalidateBytes, // Bytes it compared.
 	LaVerified,     // KYTY_LOOKAHEAD=verify: hits walked inline again and compared.
 	LaVerifyMismatches, // ... whose resources or specialization differed.
+	// Image heap discovery (ImageHeap::Rebind), KYTY_HEAP_DCC_FAST / runtime toggle heap_dcc_fast.
+	HeapRebindUs,       // Microseconds in ImageHeap::Rebind.
+	HeapDccFastKept,    // Metadata elements kept from their last decision without a look at them.
+	HeapDccFastSlow,    // Metadata elements the fast pass handed to the full check.
+	HeapDccFastMismatch, // KYTY_HEAP_DCC_FAST_VERIFY: fast decisions the full check disagreed with.
+	HeapProbesSkipped,  // KYTY_HEAP_PROBE_SKIP: changed-range probes kept without an intern.
+	HeapProbesUpdated,  // Changed-range probes interned again.
 	Count
 };
 
