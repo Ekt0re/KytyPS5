@@ -15,6 +15,8 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/computePrescan.h"
+#include "graphics/guest_gpu/command_processor/parseAhead.h"
+#include "graphics/guest_gpu/command_processor/parseAheadRuntime.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/command_processor/rawCommandBuffer.h"
 #include "graphics/guest_gpu/command_processor/waitDiagnostics.h"
@@ -64,7 +66,40 @@ GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	for (auto& limit: m_packet_limit) {
 		limit.store(UINT64_MAX, std::memory_order_relaxed);
 	}
+	ParseAheadRuntime::Start(renderer, [this](const AheadOp& op, bool feed) { FeedAhead(op, feed); });
 	m_thread = std::jthread(ThreadRun, this);
+}
+
+// KYTY_PARSE_AHEAD=feed: what Prescan's sink does, from the parse thread's decoded ops (with the
+// dispatch's user SGPRs, which the prescan does not track).
+void GuestGpu::FeedAhead(const AheadOp& op, bool feed) {
+	static const bool disabled = std::getenv("KYTY_NO_TRANSLATE_AHEAD") != nullptr;
+	if (!feed || disabled || op.regs == nullptr) return;
+	auto&            cache = m_renderer.GetPipelineCache();
+	std::scoped_lock lock(m_prescan_mutex);
+	if (op.IsDispatch()) {
+		const auto& cs    = op.regs->sh.GetCs();
+		const bool  async = op.queue != 0;
+		cache.TranslateComputeAhead(cs.cs_regs, op.dispatch_initiator, async);
+		if (cache.LookaheadActive()) {
+			cache.LookaheadComputeInfo(cs, op.dispatch_initiator, async,
+			                           op.kind == AheadOpKind::Dispatch ? op.groups.data() : nullptr,
+			                           op.indirect_args);
+		}
+		return;
+	}
+	static const bool graphics = std::getenv("KYTY_NO_GRAPHICS_AHEAD") == nullptr;
+	if (!graphics || op.queue != 0) return;
+	std::jmp_buf recover;
+	auto* const  previous = Common::g_dbg_recover;
+	if (setjmp(recover) != 0) {
+		Common::g_dbg_recover = previous;
+		return;
+	}
+	Common::g_dbg_recover = &recover;
+	cache.TranslateGraphicsAhead(op.regs->ctx, op.regs->ucfg, op.regs->sh,
+	                             op.kind == AheadOpKind::DrawIndirect);
+	Common::g_dbg_recover = previous;
 }
 
 GuestGpu::~GuestGpu() {
@@ -76,6 +111,7 @@ void GuestGpu::Shutdown() {
 	if (m_shutdown_complete) {
 		return;
 	}
+	ParseAheadRuntime::Stop();
 	{
 		Common::LockGuard lock(m_queue_mutex);
 		m_accepting = false;
@@ -142,12 +178,16 @@ void GuestGpu::Submit(std::span<const uint32_t> commands) {
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 0;
 	submission.commands = commands;
-	if (auto& cache = m_renderer.GetPipelineCache(); cache.LookaheadActive()) {
+	// KYTY_PARSE_AHEAD=feed: the parse thread feeds translate-ahead and lookahead instead.
+	submission.ahead_feed = ParseAheadRuntime::FeedFlag();
+	const bool prescan    = !submission.ahead_feed;
+	// The submit-time scan's jobs are paced by submission (the parse feed paces its own).
+	if (auto& cache = m_renderer.GetPipelineCache(); prescan && cache.LookaheadActive()) {
 		submission.lookahead_serial = m_lookahead_serials.fetch_add(1, std::memory_order_relaxed) + 1;
 		cache.LookaheadBeginSubmission(submission.lookahead_serial);
 	}
 	Enqueue(std::move(submission));
-	Prescan(0, commands);
+	if (prescan) Prescan(0, commands);
 }
 
 void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands) {
@@ -160,12 +200,14 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 1 + compute_queue;
 	submission.commands = commands;
-	if (auto& cache = m_renderer.GetPipelineCache(); cache.LookaheadActive()) {
+	submission.ahead_feed = ParseAheadRuntime::FeedFlag();
+	const bool prescan    = !submission.ahead_feed;
+	if (auto& cache = m_renderer.GetPipelineCache(); prescan && cache.LookaheadActive()) {
 		submission.lookahead_serial = m_lookahead_serials.fetch_add(1, std::memory_order_relaxed) + 1;
 		cache.LookaheadBeginSubmission(submission.lookahead_serial);
 	}
 	Enqueue(std::move(submission));
-	Prescan(1 + compute_queue, commands);
+	if (prescan) Prescan(1 + compute_queue, commands);
 }
 
 void GuestGpu::ReleaseRewind(const uint32_t* rewind) {
@@ -565,6 +607,16 @@ void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	submission.epoch = m_epoch.load(std::memory_order_acquire);
+	if (ParseAheadRuntime::Active()) {
+		// In each queue's order: the queue lock is held.
+		if (submission.type == SubmissionType::Commands) {
+			submission.execution.m_ahead_id = ++m_ahead_next_id;
+			ParseAheadRuntime::OnSubmit(submission.queue_id, submission.execution.m_ahead_id,
+			                            submission.commands, submission.ahead_feed);
+		} else if (submission.type == SubmissionType::SuspendPoint) {
+			ParseAheadRuntime::OnSuspendPoint();
+		}
+	}
 	m_accepted[submission.queue_id].fetch_add(1, std::memory_order_acq_rel);
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
@@ -735,7 +787,8 @@ void GuestGpu::ThreadRun(void* data) {
 
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
-	if (submission.lookahead_serial != 0) {
+	if (submission.lookahead_serial != 0 || submission.ahead_feed) {
+		// 0: a parse-fed submission, whose jobs the feed paces (no submission window).
 		m_renderer.GetPipelineCache().LookaheadExecuting(submission.lookahead_serial);
 	}
 
@@ -859,7 +912,8 @@ void CommandProcessor::SuspendPm4() {
 }
 
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
-	const bool debug_dump = graphics_debug_dump_enabled();
+	const bool debug_dump   = graphics_debug_dump_enabled();
+	const bool ahead_active = ParseAheadRuntime::Active();
 	const auto queue_id   = m_interrupt_event_id == 0
 	                            ? 0u
 	                            : 1u + static_cast<uint32_t>(m_interrupt_event_id) -
@@ -907,9 +961,20 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			     cursor.offset_dw, packet_header, opcode, KYTY_PM4_LEN(packet_header));
 		}
 
+		// KYTY_PARSE_AHEAD: every draw/dispatch packet the stream reaches has an ordinal, skipped
+		// or not, as the parse thread counts them.
+		const bool ahead_op = ahead_active && ParseAheadIsOp(opcode);
+		if (ahead_op && execution.m_ahead_checked != execution.m_ahead_ordinal) {
+			execution.m_ahead_checked = execution.m_ahead_ordinal;
+			ParseAheadRuntime::OnExecOp(queue_id, execution.m_ahead_id, execution.m_ahead_ordinal,
+			                            packet, std::min<uint32_t>(KYTY_PM4_LEN(packet_header), remaining_dw),
+			                            m_ctx, m_sh_ctx);
+		}
+
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
 			auto packet_dw = KYTY_PM4_LEN(packet_header);
 			EXIT_NOT_IMPLEMENTED(packet_dw > remaining_dw);
+			if (ahead_op) execution.m_ahead_ordinal++;
 			cursor.offset_dw += packet_dw;
 			execution.m_made_progress = true;
 			continue;
@@ -941,6 +1006,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (execution.m_suspended) {
 			return;
 		}
+		if (ahead_op) execution.m_ahead_ordinal++;
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
 		if (g_gpu_state != nullptr && g_gpu_state->m_counting) {

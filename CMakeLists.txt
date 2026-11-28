@@ -633,6 +633,15 @@ add_executable(recorder_tests EXCLUDE_FROM_ALL
 target_link_libraries(recorder_tests fmt::fmt common)
 target_include_directories(recorder_tests PRIVATE ${inc_headers})
 
+# KYTY_PARSE_AHEAD (experiment PARX): the parse-ahead walker and feed on synthetic streams.
+add_executable(parse_ahead_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ParseAheadTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/aheadFeed.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/parseAhead.cpp"
+)
+target_link_libraries(parse_ahead_tests kyty_test_gtest)
+target_include_directories(parse_ahead_tests PRIVATE ${inc_headers})
+
 add_executable(draw_indirect_count_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DrawIndirectCountTests.cpp"
 )
@@ -967,6 +976,7 @@ if(BUILD_TESTING)
 	add_test(NAME driver_cache_file COMMAND $<TARGET_FILE:driver_cache_file_tests>)
 	add_test(NAME pipeline_create_stats COMMAND $<TARGET_FILE:pipeline_create_stats_tests>)
 	add_test(NAME buffer_probe COMMAND $<TARGET_FILE:buffer_probe_tests>)
+	add_test(NAME parse_ahead COMMAND $<TARGET_FILE:parse_ahead_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME readback_batch COMMAND $<TARGET_FILE:readback_batch_tests>)
 	add_test(NAME skip_taint COMMAND $<TARGET_FILE:skip_taint_tests>)

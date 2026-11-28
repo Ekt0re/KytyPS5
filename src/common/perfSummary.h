@@ -219,6 +219,25 @@ enum class Counter {
 	MeshIndGpuDraws,   // Packets whose records a compute pass turned into mesh launches (no readback).
 	MeshIndGpuRecords, // ... records in them.
 	MeshIndGpuPasses,  // Compute passes that converted them (one per batch).
+	LaMissHeap,     // Lookahead lookups whose resolution assumed image-heap views or heap rows that differ now.
+	LaMissPending,  // ... with no resolution yet but a job of the same inputs still queued (cancelled).
+	LaMissInputs,   // ... with no resolution while the program had recent jobs of other inputs.
+	LaWaits,        // ... that waited for a helper resolving the same inputs.
+	LaWaitUs,       // Microseconds the command thread waited for helpers.
+	LaCancelled,    // Queued jobs the helpers skipped because the command thread had passed them.
+	LaUnpublished,  // Lookups of programs not walked ahead (call sources excluded).
+	LaHeapUses,     // Resolutions used that replayed image-heap or heap-row acquisitions.
+	LaDiffBase,     // MissInputs whose program's newest job had another shader base,
+	LaDiffArgs,     // ... another indirect-arguments address,
+	LaDiffCounts,   // ... other workgroup counts,
+	LaDiffUserData, // ... other user data.
+	LaDiffNone,     // ... the same inputs (that job was used or dropped already).
+	LaResolveBytes,      // Guest bytes the helpers read through the walk's memory callback.
+	LaHelperMinorFaults, // Minor page faults the helper threads took while resolving (Linux).
+	LaHelperMajorFaults, // Major page faults ... (Linux).
+	LaHelperSwitches,    // Involuntary context switches of helpers while resolving (Linux).
+	LaHelperSegv,        // Walker loads of walks ahead served by the exception handler (a fault each).
+	LaSkippedFaulting,   // Programs a helper stopped walking ahead because their walks fault.
 	Count
 };
 

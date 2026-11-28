@@ -1,4 +1,6 @@
 #include "loader/runtimeLinker.h"
+#include "common/perfSummary.h"
+#include "graphics/host_gpu/renderer/pipeline/lookaheadFaults.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
 
 #include "common/assert.h"
@@ -940,6 +942,8 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				// (and rejects while the GPU owns them) before it uses the walk.
 				(void)Libs::LibKernel::Memory::TryReadBacking(info->r10, &value, sizeof(value));
 				Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
+				Common::PerfSummary::Add(Common::PerfSummary::Counter::LaHelperSegv);
+				Libs::Graphics::t_lookahead_faults++;
 				return true;
 			}
 			const Libs::Graphics::ReadbackOrigin::Scope origin(

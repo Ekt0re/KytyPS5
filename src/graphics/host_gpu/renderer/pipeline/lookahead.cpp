@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/lookahead.h"
+#include "graphics/host_gpu/renderer/pipeline/lookaheadFaults.h"
 
 #include "common/perfSummary.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -14,6 +15,7 @@
 
 #if defined(__linux__)
 #include <pthread.h>
+#include <sys/resource.h>
 #endif
 
 namespace Libs::Graphics {
@@ -39,6 +41,7 @@ struct LoggedReader {
 			return false;
 		}
 		self.log->AddRange(address, values);
+		Add(Counter::LaResolveBytes, values.size_bytes());
 		return true;
 	}
 };
@@ -106,6 +109,9 @@ uint32_t WaitMicros() {
 
 // A program whose walks ahead fail this often, and never succeed, is not walked ahead again.
 constexpr uint32_t MaxFailuresWithoutSuccess = 8;
+// A program whose walks ahead fault this often is not walked ahead again (toggle
+// lookahead_fault_skip=0 keeps walking them).
+constexpr uint32_t MaxFaultingResolves = 2;
 
 template <typename T>
 bool SameVectors(const std::vector<T>& a, const std::vector<T>& b) {
@@ -169,6 +175,11 @@ void Lookahead::BeginSubmission(uint64_t serial) {
 }
 
 void Lookahead::Executing(uint64_t serial) {
+	if (serial == 0) {
+		// A submission fed by the parse thread: its jobs are paced by the feed.
+		if (m_position.exchange(0, std::memory_order_relaxed) != 0) m_queue_ready.notify_all();
+		return;
+	}
 	{
 		std::scoped_lock lock(m_queue_mutex);
 		const auto found = std::ranges::lower_bound(
@@ -182,9 +193,19 @@ void Lookahead::Executing(uint64_t serial) {
 	m_queue_ready.notify_all();
 }
 
+void Lookahead::SetFaultSkip(bool skip) {
+	// skip sets are theirs, so they clear them themselves).
+	m_fault_skip_epoch.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Lookahead::SetHelperLimit(uint32_t limit) {
+	const auto count = static_cast<uint32_t>(m_helpers.size());
+	m_helper_limit.store(limit == 0 ? count : std::min(limit, count), std::memory_order_relaxed);
+	m_queue_ready.notify_all();
+}
+
 void Lookahead::SetRowPeek(PeekRows peek, void* context) {
 	m_peek_context.store(context, std::memory_order_relaxed);
-	m_peek_rows.store(peek, std::memory_order_release);
 }
 
 void Lookahead::SetImageHeapPresent(bool present) {
@@ -489,6 +510,12 @@ void Lookahead::Store(std::unique_ptr<Resolution> resolution, const std::stop_to
 
 void Lookahead::ResolveOne(Helper& helper, LookaheadJob&& job, const std::stop_token* stop) {
 	const auto fingerprint = job.fingerprint;
+	if (const auto epoch = m_fault_skip_epoch.load(std::memory_order_relaxed);
+	    epoch != helper.fault_skip_epoch) {
+		helper.fault_skip_epoch = epoch;
+		helper.skipped.clear();
+		for (auto& [program, state]: helper.programs) state.faulting = 0;
+	}
 	if (Stale(job.sequence) || helper.skipped.contains(job.program)) {
 		m_dropped++;
 		Add(Counter::LaDropped);
@@ -496,8 +523,18 @@ void Lookahead::ResolveOne(Helper& helper, LookaheadJob&& job, const std::stop_t
 		return;
 	}
 	auto resolution = std::make_unique<Resolution>();
-	const auto start = std::chrono::steady_clock::now();
+	const auto start  = std::chrono::steady_clock::now();
+	const auto faults = t_lookahead_faults;
 	const auto result = Resolve(helper, job, *resolution);
+	if (t_lookahead_faults != faults) {
+		// Its walker loads fault (protected or unmapped pages): each costs a signal and contends
+		// with the command thread's page protection changes. Such programs are walked inline.
+		auto& faulty = helper.programs[job.program].faulting;
+		if (++faulty >= MaxFaultingResolves && m_fault_skip.load(std::memory_order_relaxed)) {
+			helper.skipped.insert(job.program);
+			Add(Counter::LaSkippedFaulting);
+		}
+	}
 	Add(Counter::LaResolveUs,
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
 	                              std::chrono::steady_clock::now() - start)
@@ -549,13 +586,26 @@ void Lookahead::Run(const std::stop_token& stop, uint32_t index) {
 			std::unique_lock lock(m_queue_mutex);
 			for (;;) {
 				if (stop.stop_requested()) return;
-				if (PopJob(job, true)) break;
+				// Toggle lookahead_one=1: only the first helper resolves (A/B of helper count).
+				if (index < m_helper_limit.load(std::memory_order_relaxed) && PopJob(job, true)) break;
 				// Woken by new jobs and by execution moving on; the timeout covers a window
 				// opened by neither (a submission the scan did not register).
 				m_queue_ready.wait_for(lock, std::chrono::milliseconds(2));
 			}
 		}
+#if defined(__linux__)
+		// Page faults the helper takes while resolving (KYTY_LOOKAHEAD stats).
+		rusage before {};
+		getrusage(RUSAGE_THREAD, &before);
+#endif
 		ResolveOne(helper, std::move(job), &stop);
+#if defined(__linux__)
+		rusage after {};
+		getrusage(RUSAGE_THREAD, &after);
+		Add(Counter::LaHelperMinorFaults, static_cast<uint64_t>(after.ru_minflt - before.ru_minflt));
+		Add(Counter::LaHelperMajorFaults, static_cast<uint64_t>(after.ru_majflt - before.ru_majflt));
+		Add(Counter::LaHelperSwitches, static_cast<uint64_t>(after.ru_nivcsw - before.ru_nivcsw));
+#endif
 	}
 }
 
