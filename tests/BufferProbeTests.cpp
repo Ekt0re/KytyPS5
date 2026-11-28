@@ -10,6 +10,12 @@ namespace {
 
 using namespace Libs::Graphics;
 
+// The filter is templated on ranges; production gives it BufferSource, the test gives it this.
+struct TestRange {
+	uint64_t address;
+	uint64_t size;
+};
+
 TEST(BufferProbe, IdenticalBytesDoNotDiffer) {
 	std::vector<uint8_t> guest(3 * 4096 + 100, 0);
 	const auto           host = guest;
@@ -90,6 +96,68 @@ TEST(BufferProbe, LineReportsFieldsWithoutProgramIdentity) {
 	EXPECT_NE(ok.find("first_diff=none"), std::string::npos) << ok;
 	EXPECT_NE(ok.find("guest=unreadable"), std::string::npos) << ok;
 	EXPECT_EQ(ok.find("UNEXPECTED"), std::string::npos) << ok;
+}
+
+TEST(BufferProbe, FindsSplitAliasesButNotMatchingViews) {
+	using AliasBinding    = BufferProbe::AliasBinding;
+	using AliasKind       = BufferProbe::AliasKind;
+	const AliasBinding x {1, 0x1000, 0x100, 0x2000, false};
+	// Two bindings of one guest range resolved to different host offsets of one buffer.
+	const AliasBinding split {2, 0x1000, 0x100, 0x3000, true};
+	EXPECT_EQ(BufferProbe::FindAlias(x, split, true), AliasKind::SameHostDifferentOffset);
+	EXPECT_STREQ(BufferProbe::AliasReason(AliasKind::SameHostDifferentOffset),
+	             "same buffer, different offsets");
+
+	// The same offset-from-guest-address is one view, not a split.
+	const AliasBinding view {3, 0x1000, 0x100, 0x2000, false};
+	EXPECT_EQ(BufferProbe::FindAlias(x, view, true), AliasKind::None);
+	// Different host buffers covering overlapping guest bytes are split too.
+	const AliasBinding other {4, 0x1080, 0x40, 0x9000, false};
+	EXPECT_EQ(BufferProbe::FindAlias(x, other, false), AliasKind::DifferentHost);
+	EXPECT_STREQ(BufferProbe::AliasReason(AliasKind::DifferentHost), "different buffers");
+	// Disjoint guest ranges cannot alias.
+	const AliasBinding apart {5, 0x2000, 0x40, 0x9000, false};
+	EXPECT_EQ(BufferProbe::FindAlias(x, apart, false), AliasKind::None);
+
+	// Two views of the shared stream buffer follow the same rule as two views of one buffer.
+	const AliasBinding stream_a {6, 0x4000, 0x40, 0x5000, false};
+	const AliasBinding stream_b {7, 0x4000, 0x40, 0x6000, false};
+	EXPECT_EQ(BufferProbe::FindAlias(stream_a, stream_b, true),
+	          AliasKind::SameHostDifferentOffset);
+}
+
+TEST(BufferProbe, FilterIsInactiveWhenUnset) {
+	const std::vector<TestRange> ranges {{0x1000, 0x100}};
+	EXPECT_FALSE(BufferProbe::Filter::Parse(nullptr).Active());
+	EXPECT_TRUE(BufferProbe::Filter::Parse(nullptr).Matches(0x2a, ranges));
+	EXPECT_TRUE(BufferProbe::Filter::Parse("").Matches(0x2a, ranges));
+	EXPECT_FALSE(BufferProbe::Filter::Parse("  ").Active());
+}
+
+TEST(BufferProbe, FilterParsesHashesAndGuestRanges) {
+	const std::vector<TestRange> ranges {{0x1000, 0x100}, {0x5000, 0x40}};
+
+	const auto hashes = BufferProbe::Filter::Parse("0x2a, 2B, nope");
+	EXPECT_TRUE(hashes.Active());
+	EXPECT_TRUE(hashes.Matches(0x2a, ranges));
+	EXPECT_TRUE(hashes.Matches(0x2b, ranges));
+	EXPECT_FALSE(hashes.Matches(0x2c, ranges));
+
+	const auto by_range = BufferProbe::Filter::Parse("0x0ff0-0x1010");
+	EXPECT_TRUE(by_range.Matches(0x99, ranges)); // 0x1000 is inside the range.
+	EXPECT_FALSE(by_range.Matches(0x99, std::vector<TestRange> {{0x1100, 0x10}}));
+	EXPECT_FALSE(by_range.Matches(
+	    0x99, std::vector<TestRange> {{0x1010, 0x10}})); // hi is exclusive.
+
+	const auto either = BufferProbe::Filter::Parse("0x2a,0x7000-0x7100");
+	EXPECT_TRUE(either.Matches(0x2a, std::vector<TestRange> {}));
+	EXPECT_TRUE(either.Matches(0x99, std::vector<TestRange> {{0x7050, 0x10}}));
+	EXPECT_FALSE(either.Matches(0x99, ranges));
+
+	// A set but unparsable filter matches nothing, rather than silently probing everything.
+	const auto garbage = BufferProbe::Filter::Parse("garbage");
+	EXPECT_TRUE(garbage.Active());
+	EXPECT_FALSE(garbage.Matches(0x2a, ranges));
 }
 
 TEST(BufferProbe, LimiterCapsLinesAndSummarises) {

@@ -6,11 +6,16 @@
 // that a focused unit test can run them without a device.
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace Libs::Graphics::BufferProbe {
 
@@ -172,6 +177,120 @@ private:
 	uint32_t m_mismatches = 0;
 	uint32_t m_unexpected = 0;
 	uint32_t m_printed    = 0;
+};
+
+// Two bindings whose guest ranges overlap must be views of the same host range with the same
+// offset from the guest address. `same_host` is computed by the caller from the host buffer
+// identities (including the shared stream buffer), which need Vulkan handles; the decision here
+// does not.
+struct AliasBinding {
+	uint32_t index      = 0;
+	uint64_t guest      = 0;
+	uint64_t size       = 0;
+	uint64_t host_start = 0;
+	bool     written    = false;
+};
+
+enum class AliasKind : uint8_t { None, SameHostDifferentOffset, DifferentHost };
+
+[[nodiscard]] constexpr AliasKind FindAlias(const AliasBinding& x, const AliasBinding& y,
+                                            bool same_host) noexcept {
+	if (x.guest >= y.guest + y.size || y.guest >= x.guest + x.size) return AliasKind::None;
+	if (!same_host) return AliasKind::DifferentHost;
+	const auto delta_x = static_cast<int64_t>(x.host_start) - static_cast<int64_t>(x.guest);
+	const auto delta_y = static_cast<int64_t>(y.host_start) - static_cast<int64_t>(y.guest);
+	return delta_x == delta_y ? AliasKind::None : AliasKind::SameHostDifferentOffset;
+}
+
+[[nodiscard]] constexpr const char* AliasReason(AliasKind kind) noexcept {
+	switch (kind) {
+		case AliasKind::SameHostDifferentOffset: return "same buffer, different offsets";
+		case AliasKind::DifferentHost: return "different buffers";
+		case AliasKind::None: break;
+	}
+	return "";
+}
+
+// KYTY_BUFFER_PROBE_FILTER, read once: a comma list of shader hashes (hex) and/or guest ranges
+// `0xLO-0xHI`. The probe's own lines carry no program identity; take the hash from the
+// shader/pipeline logs. A hash matches the dispatch's program; a range matches any probed guest
+// range that overlaps [lo, hi). Unset or empty means probe every dispatch; a set but unparsable
+// filter matches nothing instead of silently reverting to all dispatches.
+class Filter {
+public:
+	static Filter Parse(const char* value) {
+		Filter result;
+		const std::string_view text = Trim(value == nullptr ? std::string_view {} : value);
+		result.m_active             = !text.empty();
+		if (!result.m_active) return result;
+		size_t                 pos = 0;
+		while (pos < text.size()) {
+			const size_t comma = text.find(',', pos);
+			auto token = text.substr(pos, comma == std::string_view::npos ? text.size() - pos
+			                                                            : comma - pos);
+			pos = comma == std::string_view::npos ? text.size() : comma + 1;
+			token = Trim(token);
+			if (token.empty()) continue;
+			const size_t dash = token.find('-');
+			if (dash != std::string_view::npos) {
+				const auto lo = ParseHex(token.substr(0, dash));
+				const auto hi = ParseHex(token.substr(dash + 1));
+				if (lo && hi) {
+					result.m_ranges.push_back(*lo <= *hi ? Range {*lo, *hi} : Range {*hi, *lo});
+				}
+			} else if (const auto hash = ParseHex(token)) {
+				result.m_hashes.push_back(*hash);
+			}
+		}
+		return result;
+	}
+
+	[[nodiscard]] bool Active() const noexcept { return m_active; }
+
+	template <typename Ranges>
+	[[nodiscard]] bool Matches(uint64_t hash, const Ranges& ranges) const noexcept {
+		if (!m_active) return true;
+		if (std::find(m_hashes.begin(), m_hashes.end(), hash) != m_hashes.end()) return true;
+		for (const auto& range: ranges) {
+			for (const auto& filter: m_ranges) {
+				if (range.address < filter.hi && filter.lo < range.address + range.size) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+private:
+	struct Range {
+		uint64_t lo = 0;
+		uint64_t hi = 0;
+	};
+
+	[[nodiscard]] static std::string_view Trim(std::string_view token) noexcept {
+		const auto space = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+		while (!token.empty() && space(token.front())) token.remove_prefix(1);
+		while (!token.empty() && space(token.back())) token.remove_suffix(1);
+		return token;
+	}
+
+	[[nodiscard]] static std::optional<uint64_t> ParseHex(std::string_view token) noexcept {
+		token = Trim(token);
+		if (token.size() >= 2 && token[0] == '0' && (token[1] == 'x' || token[1] == 'X')) {
+			token.remove_prefix(2);
+		}
+		if (token.empty()) return std::nullopt;
+		uint64_t   value = 0;
+		const char* first = token.data();
+		const char* last  = first + token.size();
+		const auto  parsed = std::from_chars(first, last, value, 16);
+		if (parsed.ec != std::errc {} || parsed.ptr != last) return std::nullopt;
+		return value;
+	}
+
+	bool                  m_active = false;
+	std::vector<uint64_t> m_hashes;
+	std::vector<Range>    m_ranges;
 };
 
 } // namespace Libs::Graphics::BufferProbe
