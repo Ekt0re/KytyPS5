@@ -1651,8 +1651,8 @@ void PipelineCache::UpdateLookahead() {
 	if (m_lookahead == nullptr || !Common::RuntimeToggles::Enabled()) return;
 	static uint32_t calls = 0;
 	if ((calls++ & 0xffu) != 0) return;
-	const int toggle = Common::RuntimeToggles::Find("lookahead");
-	if (toggle >= 0) m_lookahead->SetActive(toggle != 0);
+	// A missing line means the environment's setting (on): an A/B arm without the line is on again.
+	m_lookahead->SetActive(Common::RuntimeToggles::Find("lookahead") != 0);
 	// lookahead_verify=1: hits are walked inline again and compared (as KYTY_LOOKAHEAD=verify).
 	m_lookahead->SetVerify(Common::RuntimeToggles::Find("lookahead_verify") > 0);
 }
