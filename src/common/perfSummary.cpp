@@ -2,6 +2,7 @@
 
 #include "common/faultStats.h"
 #include "common/frameHoles.h"
+#include "common/reportLines.h"
 
 #include <array>
 #include <chrono>
@@ -92,6 +93,9 @@ std::atomic<bool> g_total_printed {false};
 
 // KYTY_FRAME_COST=1: the existing reporter also prints one [frame] line per interval. The warning
 // fires once after ten seconds of consecutive windows with more module misses than hits.
+// KYTY_PERF_SUMMARY: the "PerfSummary ..." counter line per interval. Frame cost and fault stats
+// imply it (they print from the same sample).
+bool   g_summary        = false;
 bool   g_frame_cost     = false;
 double g_frame_bad_secs = 0.0;
 bool   g_frame_warned   = false;
@@ -212,7 +216,7 @@ Sample Take() {
 	return s;
 }
 
-void Print(const char* tag, const Sample& from, const Sample& to) {
+void Print(std::FILE* out, const char* tag, const Sample& from, const Sample& to) {
 	const auto count = [&](Counter c) {
 		return to.counters[static_cast<size_t>(c)] - from.counters[static_cast<size_t>(c)];
 	};
@@ -304,7 +308,10 @@ void Print(const char* tag, const Sample& from, const Sample& to) {
 		}
 	}
 	line += '\n';
-	std::fputs(line.c_str(), stdout);
+	// KYTY_FRAME_HOLES alone prints only its own lines; the counters stay on for the frame number.
+	if (g_summary) {
+		std::fputs(line.c_str(), out);
+	}
 	if (g_frame_cost) {
 		const auto wait_gpu     = count(Counter::FrameWaitGpuUs);
 		const auto wait_guest   = count(Counter::FrameWaitGuestUs);
@@ -314,7 +321,7 @@ void Print(const char* tag, const Sample& from, const Sample& to) {
 		const auto misses       = count(Counter::FrameModuleMisses);
 		const auto frame_line = Detail::FormatFrameLine(secs, flips, wait_gpu, wait_guest,
 		                                              materialize, lookups, hits, misses);
-		std::fputs(frame_line.c_str(), stdout);
+		std::fputs(frame_line.c_str(), out);
 		// A module miss streak is only interesting after the store has had time to settle: one
 		// window of more misses than hits is normal while it loads. Ten consecutive seconds is
 		// the same rule our original frame reporter used.
@@ -326,7 +333,7 @@ void Print(const char* tag, const Sample& from, const Sample& to) {
 		const auto warning = Detail::FormatFrameWarning(hits, misses, g_frame_bad_secs);
 		if (!warning.empty() && !g_frame_warned) {
 			g_frame_warned = true;
-			std::fputs(warning.c_str(), stdout);
+			std::fputs(warning.c_str(), out);
 		}
 	}
 	if (g_fault_stats) {
@@ -342,7 +349,7 @@ void Print(const char* tag, const Sample& from, const Sample& to) {
 		const auto expired  = count(Counter::FaultStormExpired);
 		const auto line2    = Detail::FormatFaultLine(secs, writes, reads, handler, invalidate,
 		                                          protect, lock_wait, fast, marked, kept, expired);
-		std::fputs(line2.c_str(), stdout);
+		std::fputs(line2.c_str(), out);
 		// The hot-block table is drained here, never from the fault handler. Blocks are noted at
 		// the existing HandleFault counting site, so the rate and the blocks describe the same
 		// interval without counting faults twice.
@@ -350,7 +357,11 @@ void Print(const char* tag, const Sample& from, const Sample& to) {
 		uint64_t dropped = 0;
 		const auto used  = FaultStats::g_hot_blocks.TakeTop(blocks, dropped);
 		const auto hot   = Detail::FormatFaultHotLine(blocks.data(), used, dropped);
-		std::fputs(hot.c_str(), stdout);
+		std::fputs(hot.c_str(), out);
+	}
+	// Lines other subsystems registered for this interval (Common::ReportLines).
+	if (const auto lines = ReportLines::Collect(); !lines.empty()) {
+		std::fputs(lines.c_str(), stdout);
 	}
 	if (Detail::g_frame_holes.load(std::memory_order_relaxed)) {
 		std::deque<std::string> pending;
@@ -361,15 +372,15 @@ void Print(const char* tag, const Sample& from, const Sample& to) {
 			std::swap(dropped, g_hole_lines_dropped);
 		}
 		if (dropped != 0) {
-			std::fprintf(stdout, "[frame-holes] %llu older lines dropped (queue holds %zu)\n",
+			std::fprintf(out, "[frame-holes] %llu older lines dropped (queue holds %zu)\n",
 			             static_cast<unsigned long long>(dropped), kMaxQueuedHoleLines);
 		}
 		for (const auto& hole: pending) {
-			std::fputs(hole.c_str(), stdout);
-			std::fputc('\n', stdout);
+			std::fputs(hole.c_str(), out);
+			std::fputc('\n', out);
 		}
 	}
-	std::fflush(stdout);
+	std::fflush(out);
 }
 
 void PrintTotal() {
@@ -383,7 +394,7 @@ void PrintTotal() {
 	const auto secs = std::chrono::duration<double>(now.time - g_first.time).count();
 	char       tag[48];
 	std::snprintf(tag, sizeof(tag), "total t=%.0f", secs);
-	Print(tag, g_first, now);
+	Print(stdout, tag, g_first, now);
 }
 
 } // namespace
@@ -483,6 +494,24 @@ std::string FormatFrameHolesLine(uint64_t frame, const FrameHoles::Snapshot& sna
 
 } // namespace Detail
 
+namespace Detail {
+
+void Configure(bool summary, bool frame_cost, bool fault_stats, bool frame_holes) {
+	g_summary     = summary;
+	g_frame_cost  = frame_cost;
+	g_fault_stats = fault_stats;
+	g_frame_holes.store(frame_holes, std::memory_order_relaxed);
+	FrameHoles::SetEnabled(frame_holes);
+	// Counters stay on whenever any reporter runs: the hole line numbers frames with Flips.
+	g_enabled.store(true, std::memory_order_relaxed);
+}
+
+void ReportInterval(std::FILE* out, const char* tag) {
+	Print(out, tag, g_first, Take());
+}
+
+} // namespace Detail
+
 void Start() {
 	std::lock_guard lock(g_mutex);
 	if (g_started) {
@@ -501,11 +530,9 @@ void Start() {
 	    !frame_holes) {
 		return;
 	}
-	g_started     = true;
-	g_frame_cost  = frame_cost;
-	g_fault_stats = fault_stats;
-	Detail::g_frame_holes.store(frame_holes, std::memory_order_relaxed);
-	FrameHoles::SetEnabled(frame_holes);
+	g_started = true;
+	const bool summary_env = env != nullptr && env[0] != '\0' && env[0] != '0';
+	Detail::Configure(summary_env || frame_cost || fault_stats, frame_cost, fault_stats, frame_holes);
 	bool explicit_period = false;
 	if (env != nullptr && env[0] != '\0' && env[0] != '0') {
 		if (const auto period = std::strtoul(env, nullptr, 10); period >= 2) {
@@ -517,7 +544,6 @@ void Start() {
 	if ((frame_cost || fault_stats || frame_holes) && !explicit_period) {
 		g_period = 5;
 	}
-	Detail::g_enabled.store(true, std::memory_order_relaxed);
 	g_first = Take();
 	std::atexit(PrintTotal);
 	std::at_quick_exit(PrintTotal);
@@ -531,7 +557,7 @@ void Start() {
 			const auto now = Take();
 			char       tag[48];
 			std::snprintf(tag, sizeof(tag), "t=%" PRIu64, index * g_period);
-			Print(tag, last, now);
+			Print(stdout, tag, last, now);
 			last = now;
 		}
 	}).detach();

@@ -147,6 +147,15 @@ private:
 	// Number of registered images covering each page. Written under m_lock, read without it: a
 	// write to pages no image covers has nothing to invalidate, so it need not take the lock.
 	// Leaves are allocated on first registration to keep the sparse 24-bit page space cheap.
+	// Order: RegisterImage adds the counts (under m_lock) before TrackImage write-protects the pages.
+	// A CPU write reaches Any() only after faulting on a protected page, so the protection is the flag
+	// and the count is the data: one-way publication. The kernel's page-table lock orders mprotect
+	// against the fault; a page already protected by another watcher is re-faulted until this
+	// image's watch is in, since the untrack takes the same region lock. A stale zero therefore only
+	// skips work that is not yet needed. Unregister untracks before it decrements, so the count never
+	// reads low. The leaf pointer is published with release and read with acquire so the zeroed
+	// counters are visible. No seq_cst fence is needed, because no thread stores a flag and then
+	// loads the other's.
 	class RegisteredPageCounts final {
 	public:
 		RegisteredPageCounts(): m_leaves(std::make_unique<std::atomic<Leaf*>[]>(kLeafCount)) {}

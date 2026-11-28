@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -64,18 +65,18 @@ TEST(PerfSummaryFrameHoles, LineCountsReasonsAndDistinctTargets) {
 	EXPECT_TRUE(tracker.TakeFrameLine(1).empty());
 	const uint64_t rt_addrs[]  = {0x100010000ull, 0x100020000ull};
 	const uint64_t buf_addrs[] = {0x100020000ull, 0x100030000ull};
-	tracker.RecordDraw(DrawSkipReason::ShaderBuilding, rt_addrs);
+	tracker.RecordDraw(DrawSkipReason::PipelineBuilding, rt_addrs);
 	tracker.RecordDraw(DrawSkipReason::FailedShader, {rt_addrs, 1});
-	tracker.RecordDispatch(DispatchSkipReason::Wait, buf_addrs);
+	tracker.RecordDispatch(DispatchSkipReason::NullShader, buf_addrs);
 	tracker.RecordDispatch(DispatchSkipReason::Tainted, {buf_addrs + 1, 1});
 	tracker.RecordDispatch(DispatchSkipReason::Refused);
 	const auto snapshot = tracker.TakeSnapshot();
 	const auto line     = Detail::FormatFrameHolesLine(42, snapshot);
-	EXPECT_NE(line.find("[frame-holes] frame=42 draws skipped=2 (shader-building=1, "
+	EXPECT_NE(line.find("[frame-holes] frame=42 draws skipped=2 (pipeline-building=1, "
 	                    "failed-shader=1)"),
 	          std::string::npos)
 	    << line;
-	EXPECT_NE(line.find("dispatches skipped=3 (wait=1, tainted=1, refused=1)"), std::string::npos)
+	EXPECT_NE(line.find("dispatches skipped=3 (tainted=1, refused=1, null-shader=1)"), std::string::npos)
 	    << line;
 	EXPECT_NE(line.find("targets affected=3 (0x000100010000, 0x000100020000, 0x000100030000)"),
 	          std::string::npos)
@@ -103,6 +104,53 @@ TEST(PerfSummaryFrameHoles, RecordingIsSilentWhileTheSwitchIsOff) {
 	NoteFrameHolesFrame(Common::PerfSummary::Frames());
 	EXPECT_TRUE(Common::PerfSummary::FrameHolesEnabled() == false);
 	EXPECT_TRUE(Global().TakeSnapshot().Empty());
+}
+
+// Runs one reporter interval into a temporary file and returns what it printed.
+std::string ReportOnce(const char* tag) {
+	std::FILE* out = std::tmpfile();
+	Detail::ReportInterval(out, tag);
+	std::fflush(out);
+	std::rewind(out);
+	std::string text;
+	char        buffer[4096];
+	while (const auto n = std::fread(buffer, 1, sizeof(buffer), out)) {
+		text.append(buffer, n);
+	}
+	std::fclose(out);
+	return text;
+}
+
+void ResetReporter() {
+	Detail::g_enabled.store(false, std::memory_order_relaxed);
+	Detail::g_frame_holes.store(false, std::memory_order_relaxed);
+	Common::FrameHoles::SetEnabled(false);
+	Common::FrameHoles::Global().TakeSnapshot();
+}
+
+// KYTY_FRAME_HOLES=1 on its own: the interval prints the queued hole line (numbered with the
+// flip counter, which therefore has to count) and not the multi-kilobyte counter line.
+TEST(PerfSummaryFrameHoles, HolesAloneStillPrintTheirLineButNotTheCounterLine) {
+	using namespace Common::FrameHoles;
+	Detail::Configure(false, false, false, true);
+	EXPECT_TRUE(Common::PerfSummary::Enabled()); // Counters run: the frame number is Flips.
+	Add(Counter::Flips);
+	Add(Counter::Flips);
+	NoteDrawSkip(DrawSkipReason::NoTargets);
+	NoteFrameHolesFrame(Frames());
+	const auto text = ReportOnce("t=5");
+	ResetReporter();
+	EXPECT_NE(text.find("[frame-holes] frame="), std::string::npos) << text;
+	EXPECT_NE(text.find("draws skipped=1 (no-targets=1)"), std::string::npos) << text;
+	EXPECT_EQ(text.find("PerfSummary "), std::string::npos) << text;
+}
+
+TEST(PerfSummaryFrameHoles, CounterLineStaysUnderItsOwnSwitch) {
+	Detail::Configure(true, false, false, false);
+	const auto text = ReportOnce("t=5");
+	ResetReporter();
+	EXPECT_NE(text.find("PerfSummary t=5 secs="), std::string::npos) << text;
+	EXPECT_EQ(text.find("[frame-holes]"), std::string::npos) << text;
 }
 
 } // namespace

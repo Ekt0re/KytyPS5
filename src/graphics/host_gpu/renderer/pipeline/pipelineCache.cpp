@@ -1797,28 +1797,7 @@ uint32_t PipelineCache::DeferNewTargetsOnStallMs() {
 }
 
 bool PipelineCache::NoteTargetDraw(uint64_t address, uint64_t frame) {
-	auto& history = m_target_history[address];
-	if (history.frame == ~uint64_t {0} || history.frame > frame) {
-		history = {.frame = frame, .seen = 1};
-	} else {
-		const auto age = frame - history.frame;
-		history.seen   = age >= 8 ? 0 : static_cast<uint8_t>(history.seen << age);
-		history.frame  = frame;
-		history.seen |= 1u;
-	}
-	constexpr size_t MaxTargets = 4096;
-	const bool redrawn = std::popcount(static_cast<unsigned>(history.seen & 0x3fu)) >= 3;
-	// Over the limit: drop in one pass every target not drawn in the last 8 frames (its history
-	// has shifted out anyway), instead of a full scan for the single oldest on every new address.
-	if (m_target_history.size() > MaxTargets) {
-		std::erase_if(m_target_history, [frame](const auto& entry) {
-			return entry.second.frame + 8u < frame;
-		});
-		if (m_target_history.size() > MaxTargets) {
-			m_target_history.clear();
-		}
-	}
-	return redrawn;
+	return m_target_history.Note(address, frame);
 }
 
 void PipelineCache::NoteDeferredNewTarget() {
@@ -1915,6 +1894,10 @@ PipelineCache::PipelineCache(GraphicContext& graphics,
       m_translators(TranslatorThreads()) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
+	if (CreateStats::Enabled()) {
+		// A periodic line on PerfSummary's interval, while its reporter runs.
+		CreateStats::RegisterPeriodicLine();
+	}
 	{
 		const Common::CompilePause::Scope compile_pause;
 		WarmUp(shader_store);

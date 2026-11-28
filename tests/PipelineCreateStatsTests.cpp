@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/createStats.h"
 
+#include "common/reportLines.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -53,12 +55,69 @@ void TestEmptyAndInvalidFeedback() {
 	      "invalid feedback is not counted as a hit");
 }
 
+// One sample per driver call, tagged by whether the call passed a VkPipelineCache.
+void TestPathTagging() {
+	CS::Totals totals;
+	CS::Enter(totals);
+	CS::Leave(totals, totals.graphics, 3'000, true, true, 2'000'000, true);   // Pipeline cache.
+	CS::Enter(totals);
+	CS::Leave(totals, totals.graphics, 40'000, false, false, 0, false);       // Binary store.
+	CS::Enter(totals);
+	CS::Leave(totals, totals.graphics, 50'000, false, false, 0, false);       // Binary store.
+	const auto line = CS::Line(totals);
+	Check(line.find("gfx n=3 ") != std::string::npos, "every driver call is a sample");
+	Check(line.find("gfx n=3") != std::string::npos &&
+	          line.find("cache-calls=1 binary-calls=2") != std::string::npos,
+	      "calls are tagged by path");
+	Check(line.find("cs n=0") != std::string::npos &&
+	          line.find("cache-calls=0 binary-calls=0; gfx") != std::string::npos,
+	      "compute is untouched");
+}
+
+// Cache hits are counted only over calls that passed a cache: a binary-store call never enters
+// the denominator, whatever its feedback says.
+void TestHitDenominatorOnlyCountsCacheCalls() {
+	CS::Totals totals;
+	for (int i = 0; i < 3; i++) {
+		CS::Enter(totals);
+		CS::Leave(totals, totals.compute, 2'000, true, false, 1'000'000, false);
+	}
+	Check(CS::Line(totals).find("cs n=3 wall=6ms driver=3ms max=2ms cache-hit=0/0 ") !=
+	          std::string::npos,
+	      "binary-store calls are not in the denominator");
+	CS::Enter(totals);
+	CS::Leave(totals, totals.compute, 2'000, true, true, 1'000'000, true);
+	CS::Enter(totals);
+	CS::Leave(totals, totals.compute, 900'000, true, false, 800'000'000, true);
+	Check(CS::Line(totals).find("cs n=5 ") != std::string::npos &&
+	          CS::Line(totals).find("cache-hit=1/2") != std::string::npos,
+	      "one hit over the two cache calls");
+}
+
+// The periodic line is a registered source: one line per interval, the same text as Line().
+void TestPeriodicLineIsRegisteredAndCollected() {
+	Check(Common::ReportLines::Collect().empty(), "nothing registered, nothing printed");
+	Check(CS::RegisterPeriodicLine() && CS::RegisterPeriodicLine(), "registers once");
+	CS::Enter(CS::Global());
+	CS::Leave(CS::Global(), CS::Global().graphics, 1'000, true, true, 500'000, true);
+	const auto text = Common::ReportLines::Collect();
+	Check(text.rfind("[pipeline-create] cs n=0 ", 0) == 0, "starts with the line tag");
+	Check(text.find("; gfx n=1 ") != std::string::npos &&
+	          text.find("cache-hit=1/1") != std::string::npos,
+	      "carries the process totals");
+	Check(!text.empty() && text.back() == '\n' && text.find('\n') == text.size() - 1,
+	      "exactly one newline-terminated line");
+}
+
 } // namespace
 
 int main() {
 	TestBucketEdges();
 	TestSyntheticEvents();
 	TestEmptyAndInvalidFeedback();
+	TestPathTagging();
+	TestHitDenominatorOnlyCountsCacheCalls();
+	TestPeriodicLineIsRegisteredAndCollected();
 	std::puts("PipelineCreateStatsTests: ok");
 	return 0;
 }

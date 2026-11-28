@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 namespace Common::FrameHoles {
@@ -22,9 +23,10 @@ struct Snapshot;
 // KYTY_FAULT_STATS=1 also prints [fault] rate lines from this same reporter (5 s by default):
 // write/read fault rates, handler/protection/lock-wait cost and the hottest 64 KiB blocks. The
 // fault-storm thresholds come from KYTY_FAULT_STORM_FAULTS/_FRAMES/_HOLD and are off by default.
-// KYTY_FRAME_HOLES=1 also prints one [frame-holes] line per incomplete frame from this same
-// reporter: skipped draws and dispatches by reason and the affected target addresses. The frame
-// number is the existing flip counter, never a second one. Off by default.
+// KYTY_FRAME_HOLES=1 prints one [frame-holes] line per incomplete frame from this same reporter:
+// skipped draws and dispatches by reason and the affected target addresses. On its own it prints
+// only those lines (not the "PerfSummary ..." counter line); the counters still run, because the
+// frame number is the existing flip counter, never a second one. Off by default.
 namespace Common::PerfSummary {
 
 enum class Counter {
@@ -258,6 +260,12 @@ std::string FormatFaultLine(double secs, uint64_t writes, uint64_t reads, uint64
                             uint64_t invalidate_us, uint64_t protect_us, uint64_t lock_wait_us,
                             uint64_t fast_skips, uint64_t marked, uint64_t kept, uint64_t expired);
 std::string FormatFaultHotLine(const FaultBlock* blocks, size_t count, uint64_t dropped);
+
+// Reporter state and one interval's output, split out of Start() for the unit test. `summary` is
+// the "PerfSummary ..." counter line; the other three add their own lines. Counters count whenever
+// any of the four is on.
+void Configure(bool summary, bool frame_cost, bool fault_stats, bool frame_holes);
+void ReportInterval(std::FILE* out, const char* tag);
 
 // Pure formatter for the [frame-holes] line, shared by the reporter and the unit test.
 std::string FormatFrameHolesLine(uint64_t frame, const FrameHoles::Snapshot& snapshot);

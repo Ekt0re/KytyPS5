@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/compilePause.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -1295,11 +1296,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	    static_cast<bool>(m_targets.depth.AttachmentWriteAspects());
 	// state.deferrable (KYTY_DEFER_NEW_TARGETS, off by default) deliberately lets depth writers
 	// into targets not seen redrawn be skipped during a presented-frame stall in mode 1: an opt-in
-	// trade of possible depth/shadow holes for not stalling (see GetGraphicsPrograms).
-	bool skippable = async_mode != 0 && !full_screen && !shader_write_stages &&
-	                 (async_mode == 2 || !depth_writes || state.deferrable);
+	// trade of possible depth/shadow holes for not stalling (see GetGraphicsPrograms). Full-screen
+	// and shader-write draws stay protected; the shared decision encodes both exclusions.
+	const auto decision = Common::CompilePause::DecideDrawSkip(
+	    {async_mode, full_screen, shader_write_stages != vk::PipelineStageFlags {}, depth_writes,
+	     state.deferrable});
+	bool skippable = decision.skippable;
 	// Counted only for the draws the switch made skippable (depth writers in mode 1).
-	const bool deferred_by_switch = state.deferrable && depth_writes && async_mode != 2;
+	const bool deferred_by_switch = decision.deferred_by_switch;
 	// KYTY_ASYNC_PIPELINES=3 (after simnJS e8d094827, "compile the pipelines of UI, layer and
 	// small draws without skipping them"): mode 1, but a draw the game may make only once into a
 	// cached layer is never skipped, since it would be lost for good: draws of pipelines of at
@@ -1734,6 +1738,11 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 			     "ps_inputs=%u ps=0x%016" PRIx64 " es=0x%016" PRIx64 " gs=0x%016" PRIx64 "\n",
 			     state.ps_input_info.input_num, sh_ctx.GetPs().ps_regs.data_addr,
 			     sh_ctx.GetVs().es_regs.data_addr, sh_ctx.GetVs().gs_regs.data_addr);
+		}
+		// Enabled() first: the target list is only built when the report is on.
+		if (Common::FrameHoles::Enabled()) {
+			Common::FrameHoles::NoteDrawSkip(Common::FrameHoles::DrawSkipReason::RectNoExports,
+			                                 CollectDrawTargetAddresses(buffer.GetRegisters()));
 		}
 		ResetBindings();
 		return true;

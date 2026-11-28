@@ -545,11 +545,7 @@ private:
 	ShaderRecompiler::IR::MemoryChangeSource* m_memory_changes = nullptr;
 	std::unordered_map<ProgramKey, Program, ProgramKeyHash> m_program_cache;
 	// KYTY_DEFER_NEW_TARGETS: recent per-target draw history and the current presented-frame stall.
-	struct TargetHistory {
-		uint64_t frame = ~uint64_t {0};
-		uint8_t  seen  = 0;
-	};
-	std::unordered_map<uint64_t, TargetHistory>       m_target_history;
+	Common::CompilePause::TargetHistoryMap m_target_history;
 	Common::CompilePause::FrameStallTracker           m_frame_stall;
 	std::mutex                                        m_frame_stall_mutex;
 	// Modules compiled per stage.

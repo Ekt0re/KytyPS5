@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineBinaryStore.h"
 
 #include "common/logging/log.h"
+#include "graphics/host_gpu/renderer/pipeline/createStats.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <array>
@@ -359,6 +360,47 @@ void PipelineBinaryStore::Close() {
 
 namespace {
 
+// One driver vkCreate{Compute,Graphics}Pipelines call, sampled for KYTY_PIPELINE_CREATE_STATS.
+// A logical create can run several of these (a probe, a capture, a re-create), each one sample.
+// Off, this is one cached-flag check and the call. `cache` is the cache the call passes, which
+// decides whether it can be a cache hit; `chain` is the create info's pNext chain, where the
+// creation feedback the caller asked for is filled during the call (read before the next call).
+template <typename Call>
+vk::Result MeasuredDriverCreate(bool graphics_pipeline, VkPipelineCache cache, const void* chain,
+                                const Call& call) {
+	if (!CreateStats::Enabled()) {
+		return call();
+	}
+	auto& totals = CreateStats::Global();
+	CreateStats::Enter(totals);
+	const auto begin  = std::chrono::steady_clock::now();
+	const auto result = call();
+	const auto wall_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+	                                               std::chrono::steady_clock::now() - begin)
+	                                               .count());
+	bool     valid     = false;
+	bool     hit       = false;
+	uint64_t driver_ns = 0;
+	for (auto* link = static_cast<const VkBaseInStructure*>(chain); link != nullptr;
+	     link       = link->pNext) {
+		if (link->sType != VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+			continue;
+		}
+		const auto* info = reinterpret_cast<const VkPipelineCreationFeedbackCreateInfo*>(link);
+		if (info->pPipelineCreationFeedback != nullptr) {
+			const auto flags = info->pPipelineCreationFeedback->flags;
+			valid            = (flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0;
+			hit = valid && (flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+			driver_ns = info->pPipelineCreationFeedback->duration;
+		}
+		break;
+	}
+	CreateStats::Leave(totals, graphics_pipeline ? totals.graphics : totals.compute, wall_us, valid,
+	                   hit, driver_ns, cache != VK_NULL_HANDLE);
+	return result;
+}
+
+
 thread_local const char* g_last_source = "";
 
 // Store counters every 20 s while pipelines are created.
@@ -512,7 +554,9 @@ vk::Result PipelineBinaryStore::CreateCompute(GraphicContext& graphics, vk::Pipe
                                               const vk::ComputePipelineCreateInfo& info,
                                               vk::Pipeline* pipeline) {
 	if (!m_impl->enabled) {
-		return graphics.device.createComputePipelines(cache, 1, &info, nullptr, pipeline);
+		return MeasuredDriverCreate(false, static_cast<VkPipelineCache>(cache), info.pNext, [&] {
+			return graphics.device.createComputePipelines(cache, 1, &info, nullptr, pipeline);
+		});
 	}
 	VkComputePipelineCreateInfo c_info = info;
 	const auto create                  = [&](void* next) {
@@ -524,9 +568,11 @@ vk::Result PipelineBinaryStore::CreateCompute(GraphicContext& graphics, vk::Pipe
         }
         VkPipeline handle = VK_NULL_HANDLE;
         // VUID-vkCreateComputePipelines-pNext-09616/09617: no cache with binaries or capture.
-        const auto result = static_cast<vk::Result>(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines(
-            graphics.device, next != nullptr ? VK_NULL_HANDLE : static_cast<VkPipelineCache>(cache), 1,
-            &chained, nullptr, &handle));
+        const VkPipelineCache used_cache = next != nullptr ? VK_NULL_HANDLE : static_cast<VkPipelineCache>(cache);
+        const auto result = MeasuredDriverCreate(false, used_cache, chained.pNext, [&] {
+            return static_cast<vk::Result>(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines(
+                graphics.device, used_cache, 1, &chained, nullptr, &handle));
+        });
         *pipeline = handle;
         return result;
 	};
@@ -538,7 +584,9 @@ vk::Result PipelineBinaryStore::CreateGraphics(GraphicContext& graphics, vk::Pip
                                                const vk::GraphicsPipelineCreateInfo& info,
                                                vk::Pipeline* pipeline) {
 	if (!m_impl->enabled) {
-		return graphics.device.createGraphicsPipelines(cache, 1, &info, nullptr, pipeline);
+		return MeasuredDriverCreate(true, static_cast<VkPipelineCache>(cache), info.pNext, [&] {
+			return graphics.device.createGraphicsPipelines(cache, 1, &info, nullptr, pipeline);
+		});
 	}
 	VkGraphicsPipelineCreateInfo c_info = info;
 	const auto create                   = [&](void* next) {
@@ -550,9 +598,11 @@ vk::Result PipelineBinaryStore::CreateGraphics(GraphicContext& graphics, vk::Pip
         }
         VkPipeline handle = VK_NULL_HANDLE;
         // VUID-vkCreateGraphicsPipelines-pNext-09616/09617: no cache with binaries or capture.
-        const auto result = static_cast<vk::Result>(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines(
-            graphics.device, next != nullptr ? VK_NULL_HANDLE : static_cast<VkPipelineCache>(cache), 1,
-            &chained, nullptr, &handle));
+        const VkPipelineCache used_cache = next != nullptr ? VK_NULL_HANDLE : static_cast<VkPipelineCache>(cache);
+        const auto result = MeasuredDriverCreate(true, used_cache, chained.pNext, [&] {
+            return static_cast<vk::Result>(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines(
+                graphics.device, used_cache, 1, &chained, nullptr, &handle));
+        });
         *pipeline = handle;
         return result;
 	};
