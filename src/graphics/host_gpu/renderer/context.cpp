@@ -111,6 +111,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	m_render_state.depth_stencil_attachment.depth_clear   = false;
 	m_render_state.depth_stencil_attachment.stencil_clear = false;
 	m_rendering                                           = true;
+	m_rendering_instance++;
 }
 
 void CommandBuffer::EndRendering() const {

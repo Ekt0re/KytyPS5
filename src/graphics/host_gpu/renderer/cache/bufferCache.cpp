@@ -1891,6 +1891,7 @@ namespace ChunkFences {
 
 struct Fence {
 	std::atomic<uint64_t> tick {0};
+	uint64_t              synced_low = 0; // GPU thread: lowest page refreshed in `tick`
 };
 
 inline std::unique_ptr<Fence[]> g_fences;
@@ -1913,14 +1914,47 @@ inline void Setup(uint64_t base, uint32_t count, uint32_t slot) {
 	return &g_fences[index];
 }
 
-// GPU thread: the draws of `tick` read the chunk around vaddr.
-inline void Mark(MemoryTracker& tracker, uint64_t vaddr, uint64_t tick) {
+// KYTY_TOGGLE_FILE line chunk_bda_sync=0 turns the cached-buffer refresh below off (A/B only;
+// on by default). Read at most every 256th call on the GPU thread.
+[[nodiscard]] inline bool BdaSyncOn() {
+	static uint32_t calls = 0;
+	static bool     on    = true;
+	if (Common::RuntimeToggles::Enabled() && (calls++ & 255u) == 0) {
+		on = Common::RuntimeToggles::Find("chunk_bda_sync") != 0;
+	}
+	return on;
+}
+
+// GPU thread: the draws of `tick` read the chunk around vaddr. Returns the part of the chunk whose
+// bytes a cached buffer over the pool must refresh before this tick's work reads them through it
+// (device addresses, or a binding that is not copied per draw): the held pages never fault, so
+// nothing else queues them. `top` is set on the first mark of a tick: the chunk's top page,
+// which must be uploaded before it is write-watched (watching makes it clean, and a clean page is
+// never uploaded again until the guest writes it).
+struct MarkResult {
+	uint64_t begin = 0, end = 0;
+	uint64_t top   = 0;
+};
+inline MarkResult Mark(uint64_t vaddr, uint64_t tick) {
 	uint64_t chunk_end = 0;
 	auto*    fence     = Of(vaddr, &chunk_end);
-	if (fence == nullptr || fence->tick.load(std::memory_order_relaxed) == tick) return;
-	fence->tick.store(tick, std::memory_order_release);
-	tracker.WatchRange(chunk_end - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
-	if (ChunkStats::Enabled()) ChunkStats::Get().fence_marks.fetch_add(1, std::memory_order_relaxed);
+	if (fence == nullptr) return {};
+	MarkResult result;
+	const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	if (fence->tick.load(std::memory_order_relaxed) != tick) {
+		fence->tick.store(tick, std::memory_order_release);
+		fence->synced_low = chunk_end;
+		result.top        = chunk_end - TRACKER_PAGE_SIZE;
+		if (ChunkStats::Enabled()) ChunkStats::Get().fence_marks.fetch_add(1, std::memory_order_relaxed);
+	}
+	// Blocks are written downward from the chunk's end: everything above the lowest block read
+	// in this tick is final, and draws may address any of it.
+	if (page < fence->synced_low) {
+		result.begin      = page;
+		result.end        = fence->synced_low;
+		fence->synced_low = page;
+	}
+	return result;
 }
 
 // Guest thread at a write fault inside the pool: waits while the chunk's tick is in flight.
@@ -1983,6 +2017,31 @@ static void RefreshChunkHold(MemoryTracker& tracker) {
 	            " (%u x 0x%x): no write watch, per-draw copies of its read-only bindings\n",
 	            begin, end - begin, pool.count.load(), pool.slot.load());
 	std::fflush(stdout);
+}
+
+// GTA VI (PPSA38500) chunk snapshot: a draw of `tick` read the chunk around vaddr (its read-only
+// bindings are copied per draw). Its held pages never fault, so a cached buffer over the pool (the
+// device heap's buffer when it is not zero-copy) would keep stale bytes for everything that reads
+// the chunk through it: device-address loads and bindings too large to copy. Refresh the chunk's
+// final part for this tick (queued for the next SynchronizeBda), and upload its top page now,
+// before the fence's write watch makes that page clean.
+void BufferCache::MarkChunkRead(uint64_t vaddr, uint64_t tick) {
+	const auto mark = ChunkFences::Mark(vaddr, tick);
+	if (!ChunkFences::BdaSyncOn()) {
+		if (mark.top != 0) {
+			m_memory_tracker.WatchRange(mark.top, TRACKER_PAGE_SIZE);
+		}
+		return;
+	}
+	if (mark.top != 0) {
+		RangeSet top;
+		top.Add(mark.top, TRACKER_PAGE_SIZE);
+		SynchronizeBdaRanges(top, top);
+		m_memory_tracker.WatchRange(mark.top, TRACKER_PAGE_SIZE);
+	}
+	if (mark.begin < mark.end) {
+		QueueBdaSync(mark.begin, mark.end - mark.begin);
+	}
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
@@ -2064,7 +2123,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		    copy.tick == tick &&
 		    m_stream_buffer.Position() - copy.position <= m_stream_buffer.Size() / 8) {
 			if (chunk_stats) ChunkStats::Get().streamed_pool.fetch_add(1, std::memory_order_relaxed);
-			if (snapshot) ChunkFences::Mark(m_memory_tracker, vaddr, tick);
+			if (snapshot) MarkChunkRead(vaddr, tick);
 			return {&m_stream_buffer, copy.offset};
 		}
 		auto alignment = std::max<uint64_t>(
@@ -2085,7 +2144,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			m_stream_buffer.Commit();
 			copy = {vaddr, size, m_draw_window, tick, offset, m_stream_buffer.Position()};
 			if (chunk_stats) ChunkStats::Get().streamed_pool.fetch_add(1, std::memory_order_relaxed);
-			if (snapshot) ChunkFences::Mark(m_memory_tracker, vaddr, tick);
+			if (snapshot) MarkChunkRead(vaddr, tick);
 			return {&m_stream_buffer, offset};
 		}
 		if (chunk_stats) {
@@ -2389,6 +2448,10 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		std::lock_guard lock(m_bda_sync_mutex);
 		return std::exchange(m_bda_sync, {});
 	}();
+	SynchronizeBdaRanges(queued, mapped);
+}
+
+void BufferCache::SynchronizeBdaRanges(const RangeSet& queued, const RangeSet& mapped) {
 	std::vector<vk::BufferCopy> copies;
 	std::vector<BufferUpload>   uploads;
 	uint64_t                    total_size = 0;

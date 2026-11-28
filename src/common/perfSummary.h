@@ -215,6 +215,10 @@ enum class Counter {
 	LaDiffCounts,   // ... other workgroup counts,
 	LaDiffUserData, // ... other user data.
 	LaDiffNone,     // ... the same inputs (that job was used or dropped already).
+	// KYTY_MESH_INDIRECT_GPU / toggle mesh_indirect_gpu: indirect mesh draws on AMD (no task shader).
+	MeshIndGpuDraws,   // Packets whose records a compute pass turned into mesh launches (no readback).
+	MeshIndGpuRecords, // ... records in them.
+	MeshIndGpuPasses,  // Compute passes that converted them (one per batch).
 	Count
 };
 

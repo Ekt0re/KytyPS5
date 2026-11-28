@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 
 #include "common/assert.h"
@@ -11,6 +12,7 @@
 #include "common/logging/log.h"
 #include "common/perfSummary.h"
 #include "common/profiler.h"
+#include "common/runtimeToggles.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -31,6 +33,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
+#include "gpu_blit_shaders/gpu_mesh_indirect_prepass_spv.h"
 #include "kernel/eventQueue.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
@@ -697,6 +700,210 @@ struct MeshTaskParams {
 	uint32_t          max_total      = 0;
 };
 
+// KYTY_MESH_INDIRECT_GPU (AMD, where the task shader is not usable): a compute pass
+// (gpu_mesh_indirect_prepass.comp) turns the records of indirect mesh draws into one slot each in
+// a device-local ring: the record's mesh launch, read by vkCmdDrawMeshTasksIndirectEXT, and its draw
+// parameters, read by the mesh shader at the address in push dwords 0..1. The CPU never reads the
+// records. Each packet is a job (MeshIndirectJob) in a host-visible ring; one dispatch converts a
+// batch of jobs, a workgroup row per job.
+//
+// Batching (KYTY_MESH_INDIRECT_BATCH=1, off by default; runtime toggle mesh_indirect_batch): the first
+// packet of a batch ends rendering and splits the command buffer; the pass is recorded at the end of
+// the earlier buffer when it is submitted, so it converts that packet and every later one that joins
+// the batch. A packet joins only while the rendering instance the batch's last packet drew in is
+// still open in the same command buffer (nothing ended rendering in between, so no copy, upload,
+// dispatch or shader-writing draw ran since the pass's position) and while its records hold no CPU
+// writes waiting for an upload (which would be recorded after the pass). Otherwise it starts a new
+// batch. Without batching every packet records its own pass inline.
+//
+// Rings are reused after a lap (as DispatchArgsGuard's), which the GPU is never that far behind.
+struct MeshIndirectJob {
+	vk::DeviceAddress records        = 0;
+	vk::DeviceAddress index_address  = 0;
+	uint32_t          stride         = 0;
+	uint32_t          index_size     = 0;
+	uint32_t          index_limit    = 0;
+	uint32_t          primitive_size = 0;
+	uint32_t          group_step     = 0;
+	uint32_t          max_groups     = 0;
+	uint32_t          max_instances  = 0;
+	uint32_t          max_total      = 0;
+	vk::DeviceAddress slots          = 0;
+	uint32_t          count          = 0;
+	uint32_t          pad            = 0;
+};
+static_assert(sizeof(MeshIndirectJob) == 64);
+
+class MeshIndirectPrepass {
+public:
+	static constexpr uint32_t Slots           = 1u << 16u;
+	static constexpr uint64_t SlotBytes       = 48; // 12 dwords, see the shader.
+	static constexpr uint64_t ParameterOffset = 16;
+	static constexpr uint32_t Jobs            = 1u << 16u;
+	static constexpr uint32_t MaxBatchJobs    = 4096;
+
+	struct Result {
+		vk::Buffer        buffer;
+		uint64_t          offset;
+		vk::DeviceAddress address;
+	};
+
+	MeshIndirectPrepass(GraphicContext& graphics, CommandScheduler& scheduler)
+	    : m_slots(graphics, scheduler, MemoryUsage::DeviceLocal, 0,
+	              AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, Slots * SlotBytes),
+	      m_jobs(graphics, scheduler, MemoryUsage::Upload, 0,
+	             AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+	             Jobs * sizeof(MeshIndirectJob)) {
+		EXIT_IF(m_jobs.Mapped().empty());
+		const vk::PushConstantRange range {vk::ShaderStageFlagBits::eCompute, 0,
+		                                   sizeof(vk::DeviceAddress)};
+		vk::PipelineLayoutCreateInfo layout_info {};
+		layout_info.pushConstantRangeCount = 1;
+		layout_info.pPushConstantRanges    = &range;
+		RequireVulkanSuccess(graphics.device.createPipelineLayout(&layout_info, nullptr, &m_layout),
+		                     "create mesh indirect prepass layout");
+		m_pipeline = CreateComputePipeline(graphics.device, GPU_MESH_INDIRECT_PREPASS_SPV, m_layout,
+		                                   "create mesh indirect prepass pipeline");
+		SetVulkanObjectNameF(graphics.device, m_pipeline, "Kyty.MeshIndirectPrepass");
+		m_slots_address = m_slots.BufferDeviceAddress();
+		m_jobs_address  = m_jobs.BufferDeviceAddress();
+	}
+
+	static bool BatchEnabled() {
+		static const bool env = [] {
+			const char* text = std::getenv("KYTY_MESH_INDIRECT_BATCH");
+			return text != nullptr && text[0] == '1';
+		}();
+		if (!Common::RuntimeToggles::Enabled()) {
+			return env;
+		}
+		// Re-read every 200 ms: Find() takes a mutex, and this runs for every packet.
+		static int64_t next  = 0;
+		static bool    value = env;
+		const int64_t  now   = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+		if (now >= next) {
+			next             = now + 200;
+			const int toggle = Common::RuntimeToggles::Find("mesh_indirect_batch");
+			value            = toggle < 0 ? env : toggle == 1;
+		}
+		return value;
+	}
+
+	// Whether a packet of `count` records may join the open batch (see above).
+	[[nodiscard]] bool CanJoin(vk::CommandBuffer command, uint64_t rendering_instance,
+	                           bool records_cpu_written) const {
+		return m_batch != nullptr && !m_batch->recorded && m_batch->command == command &&
+		       rendering_instance != 0 && m_batch->rendering_instance == rendering_instance &&
+		       !records_cpu_written && m_batch->jobs < MaxBatchJobs &&
+		       m_batch->first_job + m_batch->jobs < Jobs;
+	}
+
+	// A new batch, whose pass `record` records later (the scheduler's split tail).
+	void OpenBatch() {
+		if (m_next_job + MaxBatchJobs > Jobs) {
+			m_next_job = 0;
+		}
+		m_batch = std::make_shared<Batch>();
+		m_batch->first_job = m_next_job;
+	}
+
+	// The tail that records the open batch's pass.
+	Common::UniqueFunction<void, vk::CommandBuffer> BatchTail() {
+		return [this, batch = m_batch](vk::CommandBuffer command) {
+			batch->recorded = true;
+			RecordPass(command, batch->first_job, batch->jobs, batch->max_count);
+		};
+	}
+
+	// Adds a packet to the open batch; returns its slots.
+	Result AddJob(MeshIndirectJob job) {
+		EXIT_NOT_IMPLEMENTED(job.count == 0 || job.count > Slots / 4u || m_batch == nullptr ||
+		                     m_batch->recorded);
+		if (m_next_slot + job.count > Slots) {
+			m_next_slot = 0;
+		}
+		const uint64_t offset = m_next_slot * SlotBytes;
+		m_next_slot += job.count;
+		job.slots           = m_slots_address + offset;
+		const uint32_t index = m_batch->first_job + m_batch->jobs;
+		std::memcpy(m_jobs.Mapped().data() + index * sizeof(MeshIndirectJob), &job, sizeof(job));
+		if (!m_jobs.IsCoherent()) {
+			m_jobs.Flush(index * sizeof(MeshIndirectJob), sizeof(MeshIndirectJob));
+		}
+		m_batch->jobs++;
+		m_batch->max_count = std::max(m_batch->max_count, job.count);
+		m_next_job         = m_batch->first_job + m_batch->jobs;
+		return {m_slots.Handle(), offset, m_slots_address + offset};
+	}
+
+	// After the packet's draw: later packets join while this rendering instance stays open.
+	void NoteDrawn(vk::CommandBuffer command, uint64_t rendering_instance) {
+		m_batch->command            = command;
+		m_batch->rendering_instance = rendering_instance;
+	}
+
+	// Without batching: the open batch's pass, recorded now (outside rendering).
+	void RecordNow(vk::CommandBuffer command) {
+		m_batch->recorded = true;
+		RecordPass(command, m_batch->first_job, m_batch->jobs, m_batch->max_count);
+	}
+
+private:
+	struct Batch {
+		uint32_t          first_job          = 0;
+		uint32_t          jobs               = 0;
+		uint32_t          max_count          = 0;
+		bool              recorded           = false;
+		vk::CommandBuffer command            = nullptr;
+		uint64_t          rendering_instance = 0;
+	};
+
+	void RecordPass(vk::CommandBuffer command, uint32_t first_job, uint32_t jobs,
+	                uint32_t max_count) {
+		const vk::DeviceAddress address = m_jobs_address + first_job * sizeof(MeshIndirectJob);
+		// Records written by guest compute passes or copies; the producers' own barriers cover
+		// later graphics stages, this covers the pass.
+		const vk::MemoryBarrier before {
+		    .srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+		    .dstAccessMask = vk::AccessFlagBits::eShaderRead};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader |
+		                            vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0,
+		                        nullptr, 0, nullptr);
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
+		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(address),
+		                      &address);
+		command.dispatch((max_count + 63u) / 64u, jobs, 1);
+		const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+		                               .dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead |
+		                                                vk::AccessFlagBits::eShaderRead};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eDrawIndirect |
+		                            vk::PipelineStageFlagBits::eMeshShaderEXT,
+		                        {}, 1, &after, 0, nullptr, 0, nullptr);
+		Common::PerfSummary::Add(Common::PerfSummary::Counter::MeshIndGpuPasses);
+	}
+
+	Buffer                 m_slots;
+	Buffer                 m_jobs;
+	vk::PipelineLayout     m_layout        = nullptr;
+	vk::Pipeline           m_pipeline      = nullptr;
+	vk::DeviceAddress      m_slots_address = 0;
+	vk::DeviceAddress      m_jobs_address  = 0;
+	uint32_t               m_next_slot     = 0;
+	uint32_t               m_next_job      = 0;
+	std::shared_ptr<Batch> m_batch;
+};
+
+// One per process (one device); never destroyed, as it would outlive the device at exit.
+static MeshIndirectPrepass& GetMeshIndirectPrepass(RenderContext& context) {
+	static auto* prepass =
+	    new MeshIndirectPrepass(context.GetGraphics(), context.GetCommandScheduler());
+	return *prepass;
+}
+
 struct PreparedIndexBuffer {
 	vk::Buffer     buffer = nullptr;
 	vk::DeviceSize offset = 0;
@@ -1184,6 +1391,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const bool  mesh_active   = state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh;
 	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
 	const auto& mesh          = state.vertex_info[0].mesh;
+	// Indirect mesh draws without a task shader (KYTY_MESH_INDIRECT_GPU).
+	const bool  mesh_prepass  = mesh_active && !mesh_task && emit.indirect.address != 0 &&
+	                          state.vertex_info[0].indirect_draw && mesh.indirect_buffer;
+	EXIT_NOT_IMPLEMENTED(mesh_prepass && emit.indirect.count_address != 0);
 	const auto& limits        = m_context.GetGraphics().mesh_shader_properties;
 	uint32_t    mesh_groups   = 0;
 	if (mesh_active) {
@@ -1202,6 +1413,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (mesh_task) {
 		EXIT_NOT_IMPLEMENTED(emit.indirect.count > std::min(limits.maxTaskWorkGroupCount[0],
 		                                                    limits.maxTaskWorkGroupTotalCount));
+	} else if (mesh_prepass) {
+		if (emit.indirect.count == 0) {
+			return;
+		}
 	} else if (mesh_active) {
 		const auto primitives = mesh.InputPrimitiveCount(draw.index_count);
 		if (primitives == 0 || draw.instance_count == 0) {
@@ -1253,12 +1468,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	std::pair<Buffer*, uint64_t> args_buffer {};
 	std::pair<Buffer*, uint64_t> count_buffer {};
+	// CPU writes in the records are uploaded by commands recorded after a batched pass's position.
+	bool records_cpu_written = false;
 	if (emit.indirect.address != 0) {
 		const auto size = IndirectDrawRecordsSize(
 		    emit.indirect.count, emit.indirect.stride,
 		    draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 		                 : sizeof(vk::DrawIndirectCommand));
 		auto& buffer_cache = m_context.GetBufferCache();
+		records_cpu_written =
+		    mesh_prepass && buffer_cache.IsRegionCpuModified(emit.indirect.address, size);
 		if (emit.indirect.count_address != 0) {
 			EXIT_NOT_IMPLEMENTED(!m_context.GetGraphics().draw_indirect_count_enabled);
 			// Discover both ranges first so acquiring the second cannot merge and invalidate the first.
@@ -1343,7 +1562,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
 	vk::DeviceAddress task_params = 0;
-	if (mesh_task) {
+	MeshTaskParams    mesh_params {};
+	if (mesh_task || mesh_prepass) {
 		const MeshTaskParams params {
 		    .records        = args_buffer.first->BufferDeviceAddress() + args_buffer.second,
 		    .index_address  = mesh_indices,
@@ -1356,14 +1576,51 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		    .max_instances  = limits.maxMeshWorkGroupCount[1],
 		    .max_total      = limits.maxMeshWorkGroupTotalCount,
 		};
-		auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-		task_params  = stream.BufferDeviceAddress() + stream.Copy(&params, sizeof(params), 8);
+		mesh_params = params;
+		if (mesh_task) {
+			auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+			task_params  = stream.BufferDeviceAddress() + stream.Copy(&params, sizeof(params), 8);
+		}
 	}
 
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
 	auto vk_buffer = buffer.Handle();
+	MeshIndirectPrepass::Result mesh_slots {};
+	const bool                  mesh_batch = mesh_prepass && MeshIndirectPrepass::BatchEnabled();
+	if (mesh_prepass) {
+		auto& prepass = GetMeshIndirectPrepass(m_context);
+		const auto* params = &mesh_params;
+		const MeshIndirectJob job {.records        = params->records,
+		                           .index_address  = params->index_address,
+		                           .stride         = params->stride,
+		                           .index_size     = params->index_size,
+		                           .index_limit    = params->index_limit,
+		                           .primitive_size = params->primitive_size,
+		                           .group_step     = params->group_step,
+		                           .max_groups     = params->max_groups,
+		                           .max_instances  = params->max_instances,
+		                           .max_total      = params->max_total,
+		                           .count          = emit.indirect.count};
+		if (!mesh_batch ||
+		    !prepass.CanJoin(buffer.StateHandle(), buffer.RenderingInstance(), records_cpu_written)) {
+			buffer.EndRendering();
+			prepass.OpenBatch();
+			if (mesh_batch) {
+				// The pass goes to the end of the buffer so far, recorded when it is submitted.
+				m_context.GetCommandScheduler().Split(prepass.BatchTail());
+				vk_buffer = buffer.Handle();
+			}
+		}
+		mesh_slots = prepass.AddJob(job);
+		if (!mesh_batch) {
+			prepass.RecordNow(vk_buffer);
+		}
+		Common::PerfSummary::Add(Common::PerfSummary::Counter::MeshIndGpuDraws);
+		Common::PerfSummary::Add(Common::PerfSummary::Counter::MeshIndGpuRecords,
+		                         emit.indirect.count);
+	}
 	if (!mesh_active) {
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
 	}
@@ -1377,6 +1634,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		if (mesh_task) {
 			draw_data[0] = static_cast<uint32_t>(task_params);
 			draw_data[1] = static_cast<uint32_t>(task_params >> 32u);
+		} else if (mesh_prepass) {
+			// The draw of each record pushes its own slot (below).
+			const auto parameters = mesh_slots.address + MeshIndirectPrepass::ParameterOffset;
+			draw_data[0]          = static_cast<uint32_t>(parameters);
+			draw_data[1]          = static_cast<uint32_t>(parameters >> 32u);
 		} else {
 			draw_data = {draw.index_count,
 			             static_cast<uint32_t>(emit.vertex_offset),
@@ -1411,6 +1673,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
 	}
 	buffer.BeginRendering(rendering);
+	if (mesh_prepass) {
+		GetMeshIndirectPrepass(m_context).NoteDrawn(buffer.StateHandle(), buffer.RenderingInstance());
+	}
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
 	// KYTY_ASYNC_PIPELINES=3: a skipped draw would count no samples.
@@ -1473,6 +1738,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	auto* const    graphics = &m_context.GetGraphics();
 	const auto record = [=, &occlusion_queries, primitive = ucfg.GetPrimType(),
+	                     push_layout = pipeline.pipeline_layout, push_stages = pipeline.push_stages,
 	                     args   = args_buffer.first != nullptr ? args_buffer.first->Handle()
 	                                                           : vk::Buffer {},
 	                     offset = args_buffer.second,
@@ -1484,6 +1750,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		const auto crumb = GpuBreadcrumbs::Begin(*graphics, command, 'D', vs_hash, ps_hash);
 		if (mesh_task) {
 			command.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+		} else if (mesh_prepass) {
+			for (uint32_t i = 0; i < emit.indirect.count; i++) {
+				const uint64_t offset = mesh_slots.offset + i * MeshIndirectPrepass::SlotBytes;
+				const vk::DeviceAddress parameters = mesh_slots.address +
+				                                     i * MeshIndirectPrepass::SlotBytes +
+				                                     MeshIndirectPrepass::ParameterOffset;
+				command.pushConstants(push_layout, push_stages, 0, sizeof(parameters), &parameters);
+				command.drawMeshTasksIndirectEXT(mesh_slots.buffer, offset, 1,
+				                                 MeshIndirectPrepass::SlotBytes);
+			}
 		} else if (mesh_active) {
 			command.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
 		} else if (!args) {

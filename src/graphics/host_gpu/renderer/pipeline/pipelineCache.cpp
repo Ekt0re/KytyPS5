@@ -843,7 +843,8 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	    options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
 		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
 	} else if (key.stage == ShaderType::Mesh) {
-		module.mesh_task = options.input_info.vertex->indirect_draw;
+		module.mesh_task = options.input_info.vertex->indirect_draw &&
+		                   !options.input_info.vertex->mesh.indirect_buffer;
 	}
 	// Programs with GPU-selected calls depend on their callees' current code.
 	if (program.call_source == nullptr) {
@@ -2355,6 +2356,33 @@ void PipelineCache::WriteDriverCache() const {
 	                 Common::PathToString(m_driver_cache_path));
 }
 
+// KYTY_MESH_INDIRECT_GPU (on unless 0; runtime toggle mesh_indirect_gpu overrides it): where
+// the task shader is not usable (AMD), indirect mesh draws keep their records on the GPU. A
+// compute pass turns each record into a mesh launch and a parameter block the mesh shader reads by
+// device address (MeshIndirectPrepass in renderDraw.cpp), instead of the CPU reading the
+// records back (one GPU wait per readback). The toggle is re-read every 200 ms. World A/B
+// (il_ab2, il_ab3): args copy-back waits 25-30 ms/f -> 0, wall time per operation -5 to -11 %.
+static bool MeshIndirectGpuEnabled() {
+	static const bool env = [] {
+		const char* text = std::getenv("KYTY_MESH_INDIRECT_GPU");
+		return text == nullptr || text[0] != '0';
+	}();
+	if (!Common::RuntimeToggles::Enabled()) {
+		return env;
+	}
+	static std::atomic<int64_t> next {0};
+	static std::atomic<bool>    value {false};
+	const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	if (now >= next.load(std::memory_order_relaxed)) {
+		next.store(now + 200, std::memory_order_relaxed);
+		const int toggle = Common::RuntimeToggles::Find("mesh_indirect_gpu");
+		value.store(toggle < 0 ? env : toggle == 1, std::memory_order_relaxed);
+	}
+	return value.load(std::memory_order_relaxed);
+}
+
 bool PipelineCache::PrepareGraphicsStages(const HW::Context& context, const HW::UserConfig& user_config,
                                           const HW::Shader& shaders, DrawRenderState& state,
                                           GraphicsStageInputs& out, bool ahead) {
@@ -2466,7 +2494,12 @@ bool PipelineCache::PrepareGraphicsStages(const HW::Context& context, const HW::
 		// names the task dispatch of an indirect non-indexed mesh draw with no wave in flight.
 		// On AMD the records go through the CPU instead.
 		const bool task_shader_usable = m_graphics.physical_device_properties.vendorID != 0x1002u;
-		if (state.indirect_draw && !task_shader_usable) {
+		vertex_info[0].mesh.indirect_buffer = false;
+		if (state.indirect_draw && !task_shader_usable && MeshIndirectGpuEnabled()) {
+			vertex_info[0].indirect_offsets     = state.indirect_offsets;
+			vertex_info[0].indirect_draw        = true;
+			vertex_info[0].mesh.indirect_buffer = true;
+		} else if (state.indirect_draw && !task_shader_usable) {
 			static std::atomic_bool noted = false;
 			if (!noted.exchange(true, std::memory_order_relaxed)) {
 				Log::WriteToConsoleAndLog(

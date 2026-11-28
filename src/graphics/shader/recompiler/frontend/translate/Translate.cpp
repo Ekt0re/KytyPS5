@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -1219,9 +1220,26 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                     mesh.primitives_per_group > 0x1ffu ||
 			                     total_threads > 15u * options.wave_size);
 			const auto u32  = [](uint32_t value) { return IR::U32(IR::Value(value)); };
-			const auto draw = [&](uint32_t index) {
+			const auto parameter = [&](uint32_t index) {
 				return IR::U32(
 				    entry_ir.Emit(IR::ValueOpcode::MeshDrawParameter, {IR::Value(index)}));
+			};
+			// Without a task shader, indirect draws find their parameters (the payload's layout) in
+			// a block at the device address the push data holds.
+			const bool parameter_block =
+			    options.input_info.vertex->indirect_draw && mesh.indirect_buffer;
+			std::optional<std::pair<IR::U32, IR::U32>> block;
+			const auto draw = [&](uint32_t index) {
+				if (!parameter_block) {
+					return parameter(index);
+				}
+				if (!block) {
+					block.emplace(parameter(0), parameter(1));
+				}
+				return IR::U32(entry_ir.Emit(IR::ValueOpcode::LoadDeviceAddressU32,
+				                             {block->first, block->second,
+				                              IR::U32(IR::Value(index * 4u)),
+				                              IR::U1(IR::Value(true))}));
 			};
 			const auto minimum = [&](IR::U32 lhs, IR::U32 rhs) {
 				return IR::U32(entry_ir.Emit(IR::ValueOpcode::UMin32, {lhs, rhs}));

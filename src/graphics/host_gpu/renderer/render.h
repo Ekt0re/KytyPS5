@@ -122,6 +122,10 @@ public:
 
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
+	// The open rendering instance, or 0 when none is open.
+	[[nodiscard]] uint64_t RenderingInstance() const noexcept {
+		return m_rendering ? m_rendering_instance : 0;
+	}
 
 	[[nodiscard]] vk::CommandBuffer Handle() const noexcept;
 	[[nodiscard]] vk::CommandBuffer StateHandle() const noexcept { return m_buffer; }
@@ -153,6 +157,8 @@ private:
 	mutable BarrierTracker m_barriers;
 	mutable RenderState  m_render_state;
 	mutable bool         m_rendering   = false;
+	// Counts the rendering instances begun, so a caller can tell that nothing ended rendering since.
+	mutable uint64_t     m_rendering_instance = 0;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;

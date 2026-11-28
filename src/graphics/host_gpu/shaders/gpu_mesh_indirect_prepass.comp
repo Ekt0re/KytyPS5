@@ -1,0 +1,91 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Task-less indirect mesh draws (KYTY_MESH_INDIRECT_GPU, AMD): one invocation per indirect record
+// writes the record's mesh launch (VkDrawMeshTasksIndirectCommandEXT) and the draw parameters the
+// mesh shader reads by device address, with the math of gpu_mesh_indirect.task.
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Record {
+	uint dwords[5];
+};
+// MeshTaskParams in renderDraw.cpp.
+// MeshIndirectJob in renderDraw.cpp: one indirect mesh packet (the task shader's parameters, then
+// where its slots go and how many records it has).
+struct Job {
+	uint64_t records;
+	uint64_t index_address;
+	uint     stride;
+	uint     index_size;
+	uint     index_limit;
+	uint     primitive_size;
+	uint     group_step;
+	uint     max_groups;
+	uint     max_instances;
+	uint     max_total;
+	uint64_t slots;
+	uint     count;
+	uint     pad;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Jobs {
+	Job jobs[];
+};
+// One slot per record (MeshIndirectPrepass::SlotBytes): 0..2 the launch, 4..9 the draw parameters
+// (IR::PushData::MeshTaskPayloadDwordCount).
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Slot {
+	uint dwords[12];
+};
+// One workgroup row (y) per packet of the batch, 64 records per workgroup along x.
+layout(push_constant) uniform Push {
+	Jobs jobs;
+};
+
+void main() {
+	const Job params = jobs.jobs[gl_WorkGroupID.y];
+	const uint index = gl_GlobalInvocationID.x;
+	if (index >= params.count) {
+		return;
+	}
+	Record   record        = Record(params.records + uint64_t(index) * params.stride);
+	uint     vertices      = record.dwords[0];
+	uint     instances     = record.dwords[1];
+	uint64_t index_address = params.index_address;
+	// The base vertex and first instance follow the first index in indexed records.
+	uint base = 2;
+	if (params.index_size != 0) {
+		// Indices past INDEX_BUFFER_SIZE are never read.
+		const uint first = record.dwords[2];
+		vertices = min(vertices, params.index_limit - min(first, params.index_limit));
+		index_address += uint64_t(first) * params.index_size;
+		base = 3;
+	}
+	// Implausible records (garbage from a dropped writer) are clamped as the CPU path does
+	// (SanitizeIndirectRecord in graphicsRun.cpp): at most 2^24 vertices or indices, 2^26 over all
+	// instances, and a first vertex or index past 2^28 draws nothing.
+	if (record.dwords[2] >= (1u << 28u)) {
+		vertices = 0;
+	}
+	vertices = min(vertices, 1u << 24u);
+	if (vertices != 0 && uint64_t(vertices) * instances > (uint64_t(1) << 26u)) {
+		instances = (1u << 26u) / vertices;
+	}
+	uint groups = vertices < params.primitive_size
+	                  ? 0
+	                  : (vertices - params.primitive_size) / params.group_step + 1;
+	// Past the host launch limits, where direct draws exit, the record draws nothing.
+	if (groups > params.max_groups || instances > params.max_instances ||
+	    uint64_t(groups) * instances > params.max_total) {
+		groups = 0;
+	}
+	Slot slot = Slot(params.slots + uint64_t(index) * 48u);
+	slot.dwords[0] = groups;
+	slot.dwords[1] = groups == 0 ? 0 : instances;
+	slot.dwords[2] = 1;
+	slot.dwords[4] = vertices;
+	slot.dwords[5] = record.dwords[base];
+	slot.dwords[6] = params.index_size;
+	slot.dwords[7] = uint(index_address);
+	slot.dwords[8] = uint(index_address >> 32);
+	slot.dwords[9] = record.dwords[base + 1];
+}
