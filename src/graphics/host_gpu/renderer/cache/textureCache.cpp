@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/renderFix.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
+#include "graphics/host_gpu/renderer/cache/imageChurnStats.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -252,6 +253,11 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	RegisterImage(id);
 	LogLargeImageExtent(info);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::ImagesCreated);
+	ImageChurnStats::Created({.address = info.data.address,
+	                          .width   = info.extent.width,
+	                          .height  = info.extent.height,
+	                          .format  = static_cast<uint32_t>(info.pixel_format),
+	                          .levels  = info.resources.levels});
 	return id;
 }
 
@@ -360,6 +366,7 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 	DetachImage(id);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::ImagesDestroyed);
+	ImageChurnStats::Destroyed();
 	if (m_scheduler.Active()) {
 		m_scheduler.DeferRelease([this, id] { m_slot_images.erase(id); });
 	} else {
@@ -1079,6 +1086,16 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	}
 	if (!raw_view && BcAlias::Matches(requested, cached.info) &&
 	    (RetireCpuWrittenBc.Enabled() ? !cached.IsMaybeCpuDirty() : !cached.IsCpuDirty())) {
+		ImageChurnStats::AliasEvict(
+		    {requested.data.address, requested.data.size, requested.extent.width,
+		     requested.extent.height, requested.resources.levels, requested.resources.layers,
+		     static_cast<uint32_t>(requested.guest_format), static_cast<uint32_t>(requested.tile_mode),
+		     requested.bytes_per_block},
+		    {cached.info.data.address, cached.info.data.size, cached.info.extent.width,
+		     cached.info.extent.height, cached.info.resources.levels, cached.info.resources.layers,
+		     static_cast<uint32_t>(cached.info.guest_format),
+		     static_cast<uint32_t>(cached.info.tile_mode), cached.info.bytes_per_block},
+		    static_cast<uint32_t>(binding) | (cached.IsGpuModified() ? 0x100u : 0u));
 		BcAlias::Resolve(*this, cached_id, merged_id);
 		return {merged_id};
 	}
