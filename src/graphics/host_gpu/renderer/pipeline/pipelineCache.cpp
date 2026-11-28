@@ -3020,4 +3020,61 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	return Resolve(pipeline, wait);
 }
+// KYTY_PARSE_AHEAD=feed (PARX): as LookaheadCompute, with the dispatch's user SGPRs. LookaheadCompute
+// gets only the stage registers, so its jobs carry zero user data and never match a dispatch with user
+// data.
+void PipelineCache::LookaheadComputeInfo(const HW::ComputeShaderInfo& full, uint32_t dispatch_initiator,
+                                     bool async_compute, const uint32_t* groups,
+                                     uint64_t indirect_args) {
+	const auto& regs = full.cs_regs;
+	if (!LookaheadActive() || regs.data_addr == 0 || m_ahead_stop) return;
+	const bool thread_dimensions =
+	    (dispatch_initiator & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+	// The command processor reads such indirect arguments and dispatches directly.
+	if (groups == nullptr && (thread_dimensions || indirect_args == 0 || (indirect_args & 3u) != 0)) {
+		return;
+	}
+	// The same input as DispatchDirect or DispatchIndirect, as TranslateComputeAhead prepares it.
+	HW::ComputeShaderInfo info = full;
+	info.cs_regs.wave_size = Pm4::ComputeWaveSize(dispatch_initiator);
+	ShaderComputeInputInfo input;
+	ShaderParams           params;
+	input.async_compute              = async_compute;
+	input.dispatch_thread_dimensions = thread_dimensions;
+	input.host_subgroup_size         = m_compute_subgroup_size;
+	if (!TryPrepareProgram(info, input, params) || params.user_data_count > 40u) return;
+	input.lds_storage = input.lds_size_dwords * 4u > m_max_compute_shared_memory;
+	LookaheadJob job;
+	{
+		ProgramKey key {.stage           = ShaderType::Compute,
+		                .hash            = params.hash,
+		                .user_data_count = params.user_data_count};
+		BuildStageStaticKey(input, key.static_state);
+		std::scoped_lock lock(m_lookahead_mutex);
+		const auto found = m_lookahead_programs.find(key);
+		if (found == m_lookahead_programs.end()) return;
+		job.program = found->second;
+		job.plan    = &found->second->resource_plan;
+	}
+	job.shader_base     = params.Base();
+	job.user_data_count = params.user_data_count;
+	std::copy_n(params.user_data.begin(), params.user_data_count, job.user_data.begin());
+	// The runtime GetProgramImpl gives a dispatch: three counts, zero for an indirect one.
+	job.workgroup_count_size = 3;
+	if (groups != nullptr) {
+		const uint32_t group_sizes[] = {regs.num_thread_x, regs.num_thread_y, regs.num_thread_z};
+		for (uint32_t axis = 0; axis < 3u; ++axis) {
+			job.workgroup_counts[axis] = groups[axis];
+			if (thread_dimensions) {
+				const auto size  = std::max(group_sizes[axis], 1u);
+				job.workgroup_counts[axis] = groups[axis] / size + (groups[axis] % size != 0u);
+			}
+		}
+	} else {
+		job.indirect_args_address = indirect_args;
+	}
+	m_lookahead->Enqueue(std::move(job));
+}
+
+
 } // namespace Libs::Graphics

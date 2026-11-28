@@ -58,6 +58,7 @@ public:
 
 private:
 	friend class CommandProcessor;
+	friend class GuestGpu;
 
 	struct BufferCursor {
 		std::span<const uint32_t> commands; // Guest addresses.
@@ -73,9 +74,15 @@ private:
 	bool                      m_chain         = false;
 	bool                      m_suspended     = false;
 	bool                      m_made_progress = false;
+	// KYTY_PARSE_AHEAD: the submission's id and its next draw/dispatch packet's ordinal.
+	uint64_t                  m_ahead_id      = 0;
+	uint32_t                  m_ahead_ordinal = 0;
+	uint32_t                  m_ahead_checked = UINT32_MAX;
 };
 
 class CommandProcessor {
+	friend class ParseAheadShadow;
+
 public:
 	CommandProcessor(RenderContext& renderer, int interrupt_event_id)
 	    : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id) {}

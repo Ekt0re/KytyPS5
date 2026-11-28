@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
+#include "graphics/guest_gpu/command_processor/aheadFeed.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 
 #include <array>
@@ -103,9 +104,11 @@ private:
 		uint32_t                  epoch           = 0;
 		uint64_t                  flip_request_id = 0;
 		uint64_t                  lookahead_serial = 0; // KYTY_LOOKAHEAD: the scan's submission serial.
+		bool                      ahead_feed      = false; // KYTY_PARSE_AHEAD=feed
 	};
 
 	void              Enqueue(Submission submission);
+	void              FeedAhead(const AheadOp& op, bool feed);
 	// Has the compute programs that `commands` dispatches translated ahead.
 	void              Prescan(uint32_t queue_id, std::span<const uint32_t> commands);
 	void              ProcessCommands();
@@ -130,6 +133,7 @@ private:
 	std::binary_semaphore                          m_suspend_point_ready {1};
 	// The compute registers each queue's submitted commands leave, as Prescan sees them.
 	std::mutex                                     m_prescan_mutex;
+	uint64_t                                       m_ahead_next_id = 0; // m_queue_mutex
 	std::array<HW::CsStageRegisters, QueueCount>   m_prescan_regs {};
 	// The graphics queue's registers as Prescan sees them, for graphics translate-ahead.
 	std::unique_ptr<CommandProcessor>              m_prescan_shadow;
