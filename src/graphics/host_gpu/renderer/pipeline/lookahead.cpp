@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -151,7 +152,6 @@ Lookahead::~Lookahead() {
 		std::scoped_lock lock(m_queue_mutex);
 	}
 	m_queue_ready.notify_all();
-	m_table_space.notify_all();
 	for (auto& thread: m_threads) {
 		if (thread.joinable()) thread.join();
 	}
@@ -229,7 +229,6 @@ void Lookahead::SetActive(bool active) {
 		m_order.clear();
 		m_resolved_count = 0;
 	}
-	m_table_space.notify_all();
 	m_dropped += dropped;
 	Add(Counter::LaDropped, dropped);
 }
@@ -263,7 +262,7 @@ void Lookahead::Enqueue(LookaheadJob&& job) {
 	{
 		// Full: the newest job goes (the oldest are the ones the command thread needs next).
 		std::scoped_lock lock(m_queue_mutex);
-		m_program_jobs[job.program] = job.sequence;
+		m_program_jobs[job.program] = job;
 		if (m_queue.size() >= MaxQueued) {
 			dropped++;
 		} else {
@@ -365,10 +364,57 @@ Lookahead::Result Lookahead::Resolve(Helper& helper, const LookaheadJob& job, Re
 	return out.log.Finish() ? Result::Ok : Result::Failed;
 }
 
+// Which input of the program's newest job differs from what the command thread walks with: the
+// scan that queues jobs sees other registers than execution (counters, and the first cases logged).
+void Lookahead::NoteInputDifference(const LookaheadJob& job, const IR::SrtRuntime& runtime) {
+	const bool base   = job.shader_base != runtime.shader_base;
+	const bool args   = job.indirect_args_address != runtime.indirect_args_address;
+	const bool counts = !std::ranges::equal(job.WorkgroupCounts(), runtime.workgroup_counts);
+	uint32_t   words  = 0, first_word = UINT32_MAX;
+	if (job.user_data_count != runtime.user_data.size()) {
+		words = UINT32_MAX;
+	} else {
+		for (uint32_t i = 0; i < job.user_data_count; ++i) {
+			if (job.user_data[i] != runtime.user_data[i]) {
+				words++;
+				if (first_word == UINT32_MAX) first_word = i;
+			}
+		}
+	}
+	if (base) Add(Counter::LaDiffBase);
+	if (args) Add(Counter::LaDiffArgs);
+	if (counts) Add(Counter::LaDiffCounts);
+	if (words != 0) Add(Counter::LaDiffUserData);
+	if (!base && !args && !counts && words == 0) {
+		// The same inputs as its newest job: that job was used by an earlier op or dropped.
+		Add(Counter::LaDiffNone);
+		return;
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) >= 48) return;
+	std::fprintf(stderr,
+	             "[lookahead] inputs differ: shader %016" PRIx64 " base %d args %d counts %d (job %u,%u,%u"
+	             " run %u,%u,%u) user data words %u/%u first %u: job %08x run %08x\n",
+	             job.plan != nullptr ? job.plan->shader_hash : 0, base, args, counts,
+	             job.workgroup_counts[0], job.workgroup_counts[1], job.workgroup_counts[2],
+	             runtime.workgroup_counts.size() > 0 ? runtime.workgroup_counts[0] : 0u,
+	             runtime.workgroup_counts.size() > 1 ? runtime.workgroup_counts[1] : 0u,
+	             runtime.workgroup_counts.size() > 2 ? runtime.workgroup_counts[2] : 0u, words,
+	             job.user_data_count, first_word,
+	             first_word < job.user_data_count ? job.user_data[first_word] : 0u,
+	             first_word < runtime.user_data.size() ? runtime.user_data[first_word] : 0u);
+}
+
+bool Lookahead::Stale(uint64_t sequence) const {
+	return sequence + MaxLag < m_used_sequence.load(std::memory_order_relaxed) ||
+	       sequence + MaxAge < m_sequence.load(std::memory_order_relaxed);
+}
+
 size_t Lookahead::PurgePassed() {
-	const auto used    = m_used_sequence.load(std::memory_order_relaxed);
-	size_t     dropped = 0;
-	while (!m_order.empty() && m_order.front().second + MaxLag < used) {
+	size_t dropped = 0;
+	// Passed or too old, or (full) the oldest: resolutions nobody takes must not block the helpers.
+	while (!m_order.empty() &&
+	       (Stale(m_order.front().second) || m_resolved_count >= MaxResolved)) {
 		const auto [fingerprint, sequence] = m_order.front();
 		m_order.pop_front();
 		const auto found = m_table.find(fingerprint);
@@ -392,17 +438,7 @@ void Lookahead::Store(std::unique_ptr<Resolution> resolution, const std::stop_to
 	{
 		std::unique_lock lock(m_table_mutex);
 		dropped += PurgePassed();
-		// Full: the resolve thread waits for the command thread to take or pass resolutions
-		// (dropping the oldest would drop exactly the ones it takes next).
-		while (m_resolved_count >= MaxResolved) {
-			if (stop == nullptr || stop->stop_requested() || !Active()) {
-				dropped++;
-				resolution.reset();
-				break;
-			}
-			m_table_space.wait_for(lock, std::chrono::milliseconds(2));
-			dropped += PurgePassed();
-		}
+		(void)stop;
 		if (resolution != nullptr) {
 			// Oldest first: helpers finish out of order.
 			auto&      list = m_table[fingerprint];
@@ -422,8 +458,7 @@ void Lookahead::Store(std::unique_ptr<Resolution> resolution, const std::stop_to
 
 void Lookahead::ResolveOne(Helper& helper, LookaheadJob&& job, const std::stop_token* stop) {
 	const auto fingerprint = job.fingerprint;
-	if (job.sequence + MaxLag < m_used_sequence.load(std::memory_order_relaxed) ||
-	    helper.skipped.contains(job.program)) {
+	if (Stale(job.sequence) || helper.skipped.contains(job.program)) {
 		m_dropped++;
 		Add(Counter::LaDropped);
 		FinishJob(fingerprint);
@@ -508,7 +543,6 @@ std::unique_ptr<Lookahead::Resolution> Lookahead::FindResolution(uint64_t finger
 		if (list.empty()) m_table.erase(found);
 		m_resolved_count--;
 	}
-	m_table_space.notify_one();
 	return resolution;
 }
 
@@ -594,8 +628,9 @@ std::unique_ptr<Lookahead::Resolution> Lookahead::Take(const void* program,
 		if (found == m_pending.end()) {
 			const auto job = m_program_jobs.find(program);
 			if (job != m_program_jobs.end() &&
-			    job->second + RecentJobs > m_sequence.load(std::memory_order_relaxed)) {
+			    job->second.sequence + RecentJobs > m_sequence.load(std::memory_order_relaxed)) {
 				outcome = Outcome::MissInputs;
+				NoteInputDifference(job->second, runtime);
 			}
 			return nullptr;
 		}
