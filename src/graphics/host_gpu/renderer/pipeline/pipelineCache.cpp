@@ -1657,6 +1657,8 @@ void PipelineCache::UpdateLookahead() {
 	m_lookahead->SetVerify(Common::RuntimeToggles::Find("lookahead_verify") > 0);
 	m_lookahead->SetHelperLimit(Common::RuntimeToggles::Find("lookahead_one") > 0 ? 1u : 0u);
 	m_lookahead->SetFaultSkip(Common::RuntimeToggles::Find("lookahead_fault_skip") != 0);
+	m_lookahead->SetGenerations(Common::RuntimeToggles::Find("lookahead_gen") != 0,
+	                            Common::RuntimeToggles::Find("lookahead_gen_verify") > 0);
 }
 
 void PipelineCache::LookaheadStage(ShaderType stage, const ShaderParams& params,

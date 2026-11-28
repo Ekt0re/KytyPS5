@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/lookahead.h"
 #include "graphics/host_gpu/renderer/pipeline/lookaheadFaults.h"
+#include "graphics/host_gpu/pageGenerations.h"
 
 #include "common/perfSummary.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -146,6 +147,11 @@ uint32_t Lookahead::EnvHelpers() {
 
 Lookahead::Lookahead(Mode mode, Hooks hooks, bool thread, uint32_t helpers):
     m_mode(mode), m_hooks(hooks) {
+	if (mode != Mode::Off && EnvNumber("KYTY_LOOKAHEAD_GENERATIONS", 1u, 0u, 1u) != 0) {
+		PageGenerations::Global().Enable();
+		m_generations_enabled = true;
+		m_generations.store(true, std::memory_order_relaxed);
+	}
 	if (thread && mode != Mode::Off) {
 		const auto count = helpers != 0 ? helpers : EnvHelpers();
 		for (uint32_t index = 0; index < count; ++index) {
@@ -194,6 +200,8 @@ void Lookahead::Executing(uint64_t serial) {
 }
 
 void Lookahead::SetFaultSkip(bool skip) {
+	if (m_fault_skip.exchange(skip, std::memory_order_relaxed) == skip || skip) return;
+	// Off: programs skipped for faulting are walked ahead again (helpers read this flag; the
 	// skip sets are theirs, so they clear them themselves).
 	m_fault_skip_epoch.fetch_add(1, std::memory_order_relaxed);
 }
@@ -206,6 +214,7 @@ void Lookahead::SetHelperLimit(uint32_t limit) {
 
 void Lookahead::SetRowPeek(PeekRows peek, void* context) {
 	m_peek_context.store(context, std::memory_order_relaxed);
+	m_peek_rows.store(peek, std::memory_order_release);
 }
 
 void Lookahead::SetImageHeapPresent(bool present) {
@@ -383,6 +392,11 @@ Lookahead::Result Lookahead::Resolve(Helper& helper, const LookaheadJob& job, Re
 	out.heap.clear();
 	out.rows.clear();
 	out.rejects.clear();
+	out.pages.clear();
+	out.generation_epoch = 0;
+	auto&      generations = PageGenerations::Global();
+	const bool vouch       = m_generations.load(std::memory_order_relaxed);
+	const auto epoch       = vouch ? generations.Epoch() : 0; // Before any byte is read.
 	LoggedReader        reader {.hooks = m_hooks, .log = &out.log};
 	PredictingImageHeap heap;
 	heap.owner   = this;
@@ -412,7 +426,59 @@ Lookahead::Result Lookahead::Resolve(Helper& helper, const LookaheadJob& job, Re
 	if (heap.unknown || rows.unknown) return Result::Heap;
 	if (!ok || reader.failed) return Result::Failed;
 	out.log.AddLoads(scratch.loads);
-	return out.log.Finish() ? Result::Ok : Result::Failed;
+	if (!out.log.Finish()) return Result::Failed;
+	if (vouch) {
+		out.log.Pages(out.pages);
+		if (generations.Stable(out.pages, epoch)) out.generation_epoch = epoch;
+	}
+	return Result::Ok;
+}
+
+// Which input of the program's newest job differs from what the command thread walks with: the
+// scan that queues jobs sees other registers than execution (counters, and the first cases logged).
+void Lookahead::NoteInputDifference(const LookaheadJob& job, const IR::SrtRuntime& runtime) {
+	const bool base   = job.shader_base != runtime.shader_base;
+	const bool args   = job.indirect_args_address != runtime.indirect_args_address;
+	const bool counts = !std::ranges::equal(job.WorkgroupCounts(), runtime.workgroup_counts);
+	uint32_t   words  = 0, first_word = UINT32_MAX;
+	if (job.user_data_count != runtime.user_data.size()) {
+		words = UINT32_MAX;
+	} else {
+		for (uint32_t i = 0; i < job.user_data_count; ++i) {
+			if (job.user_data[i] != runtime.user_data[i]) {
+				words++;
+				if (first_word == UINT32_MAX) first_word = i;
+			}
+		}
+	}
+	if (base) Add(Counter::LaDiffBase);
+	if (args) Add(Counter::LaDiffArgs);
+	if (counts) Add(Counter::LaDiffCounts);
+	if (words != 0) Add(Counter::LaDiffUserData);
+	if (!base && !args && !counts && words == 0) {
+		// The same inputs as its newest job: that job was used by an earlier op or dropped.
+		Add(Counter::LaDiffNone);
+		return;
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) >= 48) return;
+	std::fprintf(stderr,
+	             "[lookahead] inputs differ: shader %016" PRIx64 " base %d args %d counts %d (job %u,%u,%u"
+	             " run %u,%u,%u) user data words %u/%u first %u: job %08x run %08x\n",
+	             job.plan != nullptr ? job.plan->shader_hash : 0, base, args, counts,
+	             job.workgroup_counts[0], job.workgroup_counts[1], job.workgroup_counts[2],
+	             runtime.workgroup_counts.size() > 0 ? runtime.workgroup_counts[0] : 0u,
+	             runtime.workgroup_counts.size() > 1 ? runtime.workgroup_counts[1] : 0u,
+	             runtime.workgroup_counts.size() > 2 ? runtime.workgroup_counts[2] : 0u, words,
+	             job.user_data_count, first_word,
+	             first_word < job.user_data_count ? job.user_data[first_word] : 0u,
+	             first_word < runtime.user_data.size() ? runtime.user_data[first_word] : 0u);
+}
+
+bool Lookahead::Stale(uint64_t sequence) const {
+	return sequence + MaxLag < m_used_sequence.load(std::memory_order_relaxed) ||
+	       sequence + PassedMargin < m_position.load(std::memory_order_relaxed) ||
+	       sequence + MaxAge < m_sequence.load(std::memory_order_relaxed);
 }
 
 // Which input of the program's newest job differs from what the command thread walks with: the
@@ -678,9 +744,26 @@ std::unique_ptr<Lookahead::Resolution> Lookahead::Take(const void* program,
 		// Oldest first; a resolution that no longer holds makes way for a newer one of the same
 		// inputs (it read the memory later).
 		while (auto resolution = FindResolution(fingerprint, program, runtime)) {
-			uint64_t   bytes = 0;
-			const auto check = resolution->log.StillValid(memory, bytes);
-			Add(Counter::LaRevalidateBytes, bytes);
+			uint64_t bytes = 0;
+			auto     check = GuestReadLog::Check::Changed;
+			bool     vouched = false;
+			if (resolution->generation_epoch != 0 && m_generations.load(std::memory_order_relaxed)) {
+				vouched = !PageGenerations::Global().ChangedSince(resolution->pages,
+				                                                  resolution->generation_epoch);
+				Add(vouched ? Counter::LaGenUnchanged : Counter::LaGenChanged);
+			} else {
+				Add(Counter::LaGenNone);
+			}
+			if (vouched && !m_generations_verify.load(std::memory_order_relaxed)) {
+				check = GuestReadLog::Check::Valid;
+			} else {
+				check = resolution->log.StillValid(memory, bytes);
+				Add(Counter::LaRevalidateBytes, bytes);
+				if (vouched) {
+					Add(Counter::LaGenVerified);
+					if (check != GuestReadLog::Check::Valid) Add(Counter::LaGenWrong);
+				}
+			}
 			switch (check) {
 				case GuestReadLog::Check::Valid:
 					if (!ReplayHeap(*resolution, runtime)) {

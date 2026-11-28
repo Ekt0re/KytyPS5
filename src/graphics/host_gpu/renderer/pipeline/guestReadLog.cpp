@@ -58,6 +58,18 @@ bool GuestReadLog::Finish() {
 	return true;
 }
 
+void GuestReadLog::Pages(std::vector<uint64_t>& pages) const {
+	pages.clear();
+	for (const auto& range: m_ranges) {
+		if (range.size == 0) continue;
+		for (auto page = range.address >> 12u; page <= (range.address + range.size - 1u) >> 12u; ++page) {
+			pages.push_back(page);
+		}
+	}
+	std::ranges::sort(pages);
+	pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+}
+
 GuestReadLog::Check GuestReadLog::StillValid(Memory& memory, uint64_t& bytes_compared) const {
 	std::vector<uint8_t> copy;
 	for (const auto& range: m_ranges) {

@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/faultStats.h"
 #include "graphics/host_gpu/heldRange.h"
+#include "graphics/host_gpu/pageGenerations.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
@@ -136,6 +137,8 @@ public:
 		}
 		auto&      bits = GetBits<source>();
 		RegionBits changed = enable ? RegionBits(~bits, start, end) : RegionBits(bits, start, end);
+		RegionBits generation_pages;
+		const bool generations = GenerationsBefore(changed, generation_pages);
 		if constexpr (source == DirtySource::Cpu && enable) {
 			// Called under the lock. Counts re-armed pages that fault again; off unless the storm
 			// threshold was set, so normal runs keep their existing protection behaviour.
@@ -153,6 +156,7 @@ public:
 		} else {
 			UpdateProtection<enable, true>(changed);
 		}
+		if (generations) GenerationsAfter(generation_pages);
 	}
 
 	// Marks the pages of the range GPU dirty unless they are CPU dirty, and calls func(address,
@@ -169,10 +173,13 @@ public:
 		auto either = m_cpu_dirty;
 		either |= m_gpu_dirty;
 		RegionBits changed(~either, start, end);
+		RegionBits generation_pages;
+		const bool generations = GenerationsBefore(mask, generation_pages);
 		for (const auto [first, last]: mask) {
 			m_gpu_dirty.SetRange(first, last);
 		}
 		UpdateProtection<true, true>(changed);
+		if (generations) GenerationsAfter(generation_pages);
 		for (const auto [first, last]: mask) {
 			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
 		}
@@ -190,10 +197,13 @@ public:
 		if (changed.None()) {
 			return;
 		}
+		RegionBits generation_pages;
+		const bool generations = GenerationsBefore(changed, generation_pages);
 		for (const auto [first, last]: changed) {
 			m_cpu_dirty.SetRange(first, last);
 		}
 		UpdateProtection<false, false>(changed);
+		if (generations) GenerationsAfter(generation_pages);
 	}
 
 	// With hold_hot, pages the storm rule marked are reported but keep their dirty bit and stay
@@ -211,6 +221,8 @@ public:
 		}
 		if constexpr (clear) Changed();
 		RegionBits mask(bits, start, end);
+		RegionBits generation_pages;
+		const bool generations = clear && GenerationsBefore(mask, generation_pages);
 		if constexpr (clear) {
 			const auto [held_first, held_last] =
 			    source == DirtySource::Cpu && hold_range ? HeldPages(start, end)
@@ -237,6 +249,7 @@ public:
 				}
 			}
 		}
+		if (generations) GenerationsAfter(generation_pages);
 		for (const auto [first, last]: mask) {
 			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
 		}
@@ -245,6 +258,27 @@ public:
 	TrackingSpinLock lock;
 
 private:
+	// PageGenerations (when enabled): the pages a transition changes read as unstable from before
+	// their protection changes until GenerationsAfter notes their final state with a later epoch.
+	bool GenerationsBefore(const RegionBits& pages, RegionBits& copy) {
+		auto& table = PageGenerations::Global();
+		if (!table.Enabled() || pages.None()) return false;
+		copy |= pages; // copy starts empty (BitArray has no copy assignment)
+		const auto now = table.Begin();
+		for (const auto [first, last]: pages) {
+			table.NoteRun(m_cpu_addr / TRACKER_PAGE_SIZE, first, last, now, [](size_t) { return true; });
+		}
+		return true;
+	}
+	void GenerationsAfter(const RegionBits& pages) {
+		auto&      table = PageGenerations::Global();
+		const auto now   = table.Begin();
+		for (const auto [first, last]: pages) {
+			table.NoteRun(m_cpu_addr / TRACKER_PAGE_SIZE, first, last, now,
+			              [this](size_t page) { return m_cpu_dirty.Get(page) || m_gpu_dirty.Get(page); });
+		}
+	}
+
 	// The pages of [start, end) inside the held range, as [first, last) page indexes.
 	[[nodiscard]] std::pair<size_t, size_t> HeldPages(size_t start, size_t end) const {
 		const auto [begin, finish] = HeldRange::Get();

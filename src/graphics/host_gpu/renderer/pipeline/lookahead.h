@@ -111,6 +111,10 @@ public:
 		std::deque<HeapUse>                          heap; // In the order the walk acquired them.
 		std::vector<RowUse>                          rows;
 		std::vector<RowReject>                       rejects;
+		// PageGenerations: the pages of every logged read and the epoch they were stable at
+		// (generation_epoch 0: not vouched for, the bytes are compared).
+		std::vector<uint64_t>                        pages;
+		uint64_t                                     generation_epoch = 0;
 	};
 
 	enum class Outcome : uint8_t {
@@ -139,6 +143,13 @@ public:
 	// Runtime switch (toggle lookahead): off drops everything queued and resolved.
 	void SetActive(bool active);
 	[[nodiscard]] bool Active() const { return m_active.load(std::memory_order_relaxed); }
+	// Revalidation by page generations (KYTY_LOOKAHEAD_GENERATIONS, default on; toggle
+	// lookahead_gen=0 compares bytes again, lookahead_gen_verify=1 also compares and counts
+	// disagreements).
+	void SetGenerations(bool use, bool verify) {
+		m_generations.store(use && m_generations_enabled, std::memory_order_relaxed);
+		m_generations_verify.store(verify, std::memory_order_relaxed);
+	}
 	// Toggle lookahead_fault_skip (default on): programs whose walks ahead fault are walked inline.
 	void SetFaultSkip(bool skip);
 	// Helpers that resolve (0 = all; toggle lookahead_one=1 gives 1).
@@ -259,6 +270,9 @@ private:
 	std::atomic<bool>     m_image_heap_present {false};
 	std::atomic<uint32_t> m_helper_limit {UINT32_MAX};
 	std::atomic<bool>     m_fault_skip {true};
+	bool                  m_generations_enabled = false;
+	std::atomic<bool>     m_generations {false};
+	std::atomic<bool>     m_generations_verify {false};
 	std::atomic<uint64_t> m_fault_skip_epoch {0};
 	std::atomic<uint64_t> m_position {0}; // First job sequence of the submission executing.
 	std::deque<std::pair<uint64_t, uint64_t>> m_submissions; // (serial, first sequence); queue mutex.

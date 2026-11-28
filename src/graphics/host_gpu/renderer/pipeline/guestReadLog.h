@@ -45,6 +45,9 @@ public:
 
 	[[nodiscard]] Check StillValid(Memory& memory, uint64_t& bytes_compared) const;
 
+	// The 4 KiB pages (address >> 12) of every logged read, sorted and unique (after Finish).
+	void Pages(std::vector<uint64_t>& pages) const;
+
 	[[nodiscard]] size_t RangeCount() const { return m_ranges.size(); }
 	[[nodiscard]] size_t LoadCount() const { return m_loads.size(); }
 

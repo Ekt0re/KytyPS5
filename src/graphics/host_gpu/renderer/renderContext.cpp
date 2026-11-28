@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/pageGenerations.h"
 #include "graphics/host_gpu/renderer/cache/chunkStats.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
 
@@ -254,6 +255,8 @@ bool RenderContext::MappingChangedSince(uint64_t generation, uint64_t vaddr,
 }
 
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+	// The tracker does not see a mapping change: page generations treat it as one.
+	if (auto& generations = PageGenerations::Global(); generations.Enabled()) generations.Touch(vaddr, size);
 	std::lock_guard lock(m_mapped_ranges_mutex);
 	m_mapped_ranges.Add(vaddr, size);
 	NoteMappingChange(vaddr, size);
@@ -331,6 +334,7 @@ void RenderContext::MapFreshMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+	if (auto& generations = PageGenerations::Global(); generations.Enabled()) generations.Touch(vaddr, size);
 	if (CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported memory unmap from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
