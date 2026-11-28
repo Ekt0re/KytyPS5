@@ -376,12 +376,13 @@ private:
 	std::unique_ptr<Buffer>                           m_mirror;
 	// Early submission after known producers (KYTY_SRT_EARLY_SUBMIT).
 	struct EarlyWrite {
-		uint64_t begin = 0, end = 0, program = 0;
+		uint64_t begin = 0, end = 0, program = 0, op = 0;
 	};
 	void                    RefreshEarlySubmit();
 	void                    LearnProducer(uint64_t begin, uint64_t end, bool device_address);
 	bool                    m_early_env = false, m_early_on = false, m_early_flush = false;
-	uint64_t                m_writer_program = 0, m_address_writer = 0, m_early_tick = 0;
+	uint64_t                m_writer_program = 0, m_address_writer = 0, m_early_tick = 0, m_early_op = 0;
+	uint64_t                m_early_near = 0;
 	std::vector<EarlyWrite> m_early_writes;
 	// (producer program, readback count when it last made a readback flush): submitted early
 	// while that was within the last 512 flushing readbacks (about 20 per frame).

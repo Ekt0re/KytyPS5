@@ -626,10 +626,10 @@ void BufferCache::RefreshEarlySubmit() {
 		m_early_report = now + std::chrono::seconds(10);
 		std::fprintf(stderr,
 		             "[srtgpu-early] on=%d programs=%zu early_submits=%" PRIu64 " learned=%" PRIu64
-		             " producer_unknown=%" PRIu64 "\n",
+		             " producer_unknown=%" PRIu64 " producer_near=%" PRIu64 "\n",
 		             m_early_on ? 1 : 0, m_early_programs.size(), m_early_flushes, m_early_learned,
-		             m_early_unknown);
-		m_early_flushes = m_early_learned = m_early_unknown = 0;
+		             m_early_unknown, m_early_near);
+		m_early_flushes = m_early_learned = m_early_unknown = m_early_near = 0;
 	}
 }
 
@@ -640,6 +640,11 @@ void BufferCache::LearnProducer(uint64_t begin, uint64_t end, bool device_addres
 	} else if (m_early_tick == m_scheduler.CurrentTick()) {
 		for (auto it = m_early_writes.rbegin(); it != m_early_writes.rend(); ++it) {
 			if (it->begin < end && begin < it->end) {
+				// A producer right before its reader gains nothing from an early submit.
+				if (m_early_op - it->op < 4) {
+					m_early_near++;
+					return;
+				}
 				producer = it->program;
 				break;
 			}
@@ -676,7 +681,7 @@ void BufferCache::RecordPendingWrites() {
 		}
 		if (m_writer_program != 0 && m_early_writes.size() < 65536) {
 			m_pending_writes.ForEach([this](uint64_t begin, uint64_t end) {
-				m_early_writes.push_back({begin, end, m_writer_program});
+				m_early_writes.push_back({begin, end, m_writer_program, m_early_op});
 			});
 		}
 		if (m_writer_program != 0) {
@@ -689,6 +694,7 @@ void BufferCache::RecordPendingWrites() {
 		}
 	}
 	m_writer_program = 0;
+	m_early_op++;
 	if (m_tick_wait && !m_hot_writers.Empty()) {
 		bool hot = m_address_writes_pending && m_hot_writers.DeviceAddressHot();
 		m_pending_writes.ForEach([&](uint64_t begin, uint64_t end) {
