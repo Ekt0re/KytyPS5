@@ -3,6 +3,7 @@
 #include "graphics/shader/recompiler/Tessellation.h"
 
 #include "common/assert.h"
+#include "common/faultReport.h"
 #include "common/logging/log.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
@@ -766,9 +767,13 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 
 	LOGF("ShaderRecompiler %s phase begin: hash=0x%016" PRIx64 " SPIR-V EmitProgram\n", stage,
 	     ir.shader_hash);
+	char emit_activity[128];
+	std::snprintf(emit_activity, sizeof(emit_activity), "spirv emit %s", stage);
+	Common::FaultReport::ScopedActivity emit_scope(emit_activity);
+	Spirv::EmitStats emit_stats;
 	const auto spirv_begin = std::chrono::steady_clock::now();
 	auto spirv = Spirv::EmitProgram(ir, options.input_info, push_data, *options.profile,
-	                                options.emit_debug_info);
+	                                options.emit_debug_info, &emit_stats);
 	FirePassTimingHook("EmitProgram",
 	                   static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                             std::chrono::steady_clock::now() - spirv_begin)
@@ -780,8 +785,10 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	                               std::chrono::steady_clock::now() - emit_begin)
 	                               .count()));
 	CompileResult result;
-	result.spirv   = std::move(spirv);
-	result.program = std::move(ir);
+	result.spirv      = std::move(spirv);
+	result.program    = std::move(ir);
+	result.emit_stats = emit_stats;
+	result.emit_stats.total_words = result.spirv.size();
 	if (options.dump_ir) {
 		result.decoded_dump = std::move(translated.decoded_dump);
 		result.ir_dump      = std::move(ir_dump);

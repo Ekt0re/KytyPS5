@@ -15,6 +15,24 @@ namespace Common::FaultReport {
 // With `name` the host thread is also given that name (at most 15 characters on Linux).
 void SetThreadTag(const char* tag, const char* name = nullptr) noexcept;
 
+// Sets a per-thread activity detail printed alongside the thread tag on a fault (for example the
+// shader stage and word count a worker is compiling). The record is a thread-local pointer: the
+// caller keeps the string alive until it is cleared. Passing nullptr or "" clears it.
+// Allocation-free, does no formatting, and is signal-safe.
+void SetThreadActivity(const char* detail) noexcept;
+
+// RAII guard for SetThreadActivity; restores the previous activity pointer on exit.
+class ScopedActivity {
+public:
+	explicit ScopedActivity(const char* detail) noexcept;
+	~ScopedActivity() noexcept;
+	ScopedActivity(const ScopedActivity&)            = delete;
+	ScopedActivity& operator=(const ScopedActivity&) = delete;
+
+private:
+	const char* m_previous = nullptr;
+};
+
 // Reads loaded modules (and, once, main executable symbols on Linux or DbgHelp setup on Windows).
 void RefreshModules();
 
