@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
 #include "graphics/host_gpu/renderer/bdaGuard.h"
+#include "graphics/host_gpu/renderer/cache/chunkStats.h"
+#include "graphics/host_gpu/heldRange.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -755,10 +757,21 @@ std::shared_ptr<ShaderRecompiler::IR::MemoryChangeStamp> BufferCache::Track(uint
 	                                          backing_before, content_before, std::move(memory));
 }
 
+namespace ChunkFences {
+inline void Wait(CommandScheduler& scheduler, uint64_t vaddr);
+} // namespace ChunkFences
+
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	KYTY_PROFILER_BLOCK("BufferCache::InvalidateMemory");
 	const auto started = Common::FaultStats::NowNs();
-	WaitZeroCopyReads(vaddr, size);
+	// GTA VI (PPSA38500) chunk snapshot, heldRange.h: inside the game's command-chunk pool the
+	// chunk fences decide, not the fence of the zero-copy buffer around the pool (the game's whole
+	// device heap).
+	if (HeldRange::Enabled() && HeldRange::Contains(vaddr, size)) {
+		ChunkFences::Wait(m_scheduler, vaddr);
+	} else {
+		WaitZeroCopyReads(vaddr, size);
+	}
 	m_memory_tracker.InvalidateRegion(vaddr, size,
 	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true); });
 	QueueBdaSync(vaddr, size);
@@ -766,6 +779,15 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::InvalidateWriteWindow(uint64_t vaddr, uint64_t size) {
+	// GTA VI (PPSA38500) chunk snapshot, heldRange.h: no window over the game's command-chunk
+	// pool. Its pages are unwatched already except each chunk's fenced top page, which must stay
+	// watched, and the zero-copy fence of the buffer around the pool does not apply there.
+	if (HeldRange::Enabled()) {
+		const auto [begin, end] = HeldRange::Get();
+		if (begin != end && vaddr < end && vaddr + size > begin) {
+			return;
+		}
+	}
 	WaitZeroCopyReads(vaddr, size);
 	m_memory_tracker.MarkCleanAsCpuModified(vaddr, size);
 	// Shader address reads see the window's CPU bytes only through these uploads.
@@ -1271,6 +1293,9 @@ void BufferCache::FenceZeroCopyRead(BufferId id, Buffer& buffer, uint64_t /*vadd
 	}
 	Common::PerfSummary::ScopedMicros timer(Common::PerfSummary::Counter::ZcFenceUs);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::ZcFences);
+	if (ChunkStats::Enabled()) {
+		ChunkStats::NoteZeroCopyFence(buffer.CpuAddress(), buffer.Size());
+	}
 	buffer.last_read_tick = tick;
 	// Clearing CPU-dirty state write-protects the pages the CPU wrote since; the others are
 	// protected already. Nothing to upload: guest memory is the buffer. The whole buffer, as later
@@ -1309,6 +1334,21 @@ void BufferCache::WaitZeroCopyReads(uint64_t vaddr, uint64_t size) {
 	}
 	KYTY_PROFILER_BLOCK("BufferCache::ZeroCopyReadWait");
 	Common::PerfSummary::ScopedMicros timer(Common::PerfSummary::Counter::ZcWaitUs);
+	// KYTY_CHUNK_STATS=1: whether the waiting write is inside GTA VI's command-chunk pool.
+	struct ChunkWaitNote {
+		uint64_t vaddr, size;
+		bool     on;
+		std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+		~ChunkWaitNote() {
+			if (on) {
+				ChunkStats::NoteZeroCopyWait(
+				    vaddr, size,
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+				                              std::chrono::steady_clock::now() - start)
+				                              .count()));
+			}
+		}
+	} chunk_wait_note {vaddr, size, ChunkStats::Enabled()};
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::ZcReadWaits);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::ZeroCopyReadWaits);
 	m_zero_copy_fences.CountWait(vaddr, size, tick);
@@ -1713,6 +1753,111 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
 }
 
+// GTA VI (PPSA38500) chunk snapshot, heldRange.h: per-chunk fences. The guest's end-of-pipe
+// labels are written when the command processor parses them, before the host GPU runs the work, so the game can recycle a
+// command chunk while host GPU work that reads it (through its whole-heap binding) is still
+// queued. Each chunk keeps the newest tick whose draws had their constants copied from it, and its
+// top page is write-watched: a recycled chunk is written from its end down (the first draw's
+// constants), so that first write waits for the tick, and every later write is safe. Writes the
+// game makes while it is still filling a chunk go below the blocks already read and never wait.
+namespace ChunkFences {
+
+struct Fence {
+	std::atomic<uint64_t> tick {0};
+};
+
+inline std::unique_ptr<Fence[]> g_fences;
+inline uint64_t                  g_base  = 0;
+inline uint64_t                  g_slot  = 0;
+inline uint32_t                  g_count = 0;
+
+inline void Setup(uint64_t base, uint32_t count, uint32_t slot) {
+	g_fences = std::make_unique<Fence[]>(count);
+	g_slot   = slot;
+	g_count  = count;
+	g_base   = base;
+}
+
+[[nodiscard]] inline Fence* Of(uint64_t vaddr, uint64_t* chunk_end = nullptr) {
+	if (g_fences == nullptr || vaddr < g_base) return nullptr;
+	const auto index = (vaddr - g_base) / g_slot;
+	if (index >= g_count) return nullptr;
+	if (chunk_end != nullptr) *chunk_end = g_base + (index + 1) * g_slot;
+	return &g_fences[index];
+}
+
+// GPU thread: the draws of `tick` read the chunk around vaddr.
+inline void Mark(MemoryTracker& tracker, uint64_t vaddr, uint64_t tick) {
+	uint64_t chunk_end = 0;
+	auto*    fence     = Of(vaddr, &chunk_end);
+	if (fence == nullptr || fence->tick.load(std::memory_order_relaxed) == tick) return;
+	fence->tick.store(tick, std::memory_order_release);
+	tracker.WatchRange(chunk_end - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+	if (ChunkStats::Enabled()) ChunkStats::Get().fence_marks.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Guest thread at a write fault inside the pool: waits while the chunk's tick is in flight.
+inline void Wait(CommandScheduler& scheduler, uint64_t vaddr) {
+	auto* fence = Of(vaddr);
+	if (fence == nullptr) return;
+	const auto tick = fence->tick.load(std::memory_order_acquire);
+	if (tick == 0 || CommandScheduler::InDeferredOperation() || scheduler.IsFree(tick)) return;
+	KYTY_PROFILER_BLOCK("BufferCache::ChunkFenceWait");
+	const auto start = std::chrono::steady_clock::now();
+	if (GuestGpu::IsGpuThread()) {
+		scheduler.Wait(tick);
+	} else {
+		if (tick == scheduler.CurrentTick()) {
+			scheduler.Context().GetGpu().SendCommandSync([&scheduler, tick] {
+				if (tick == scheduler.CurrentTick()) {
+					scheduler.Flush();
+				}
+			});
+		}
+		scheduler.Wait(tick);
+	}
+	if (ChunkStats::Enabled()) {
+		auto& stats = ChunkStats::Get();
+		stats.fence_waits.fetch_add(1, std::memory_order_relaxed);
+		stats.fence_wait_us.fetch_add(
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+		                              std::chrono::steady_clock::now() - start)
+		                              .count()),
+		    std::memory_order_relaxed);
+	}
+}
+
+} // namespace ChunkFences
+
+// GTA VI (PPSA38500 01.002.001) chunk snapshot, heldRange.h: once the game has set up its
+// command-chunk pool (its globals at eboot va 0xE3BED90..0xE3BEDA4 hold it), the tracker holds the pool's pages: they stay CPU-dirty and are
+// never write-watched, so the game's command and constant writes into its chunks no longer fault
+// or wait for zero-copy reads. Read-only bindings inside the pool are copied per draw instead
+// (ObtainBuffer). GPU thread only.
+static void RefreshChunkHold(MemoryTracker& tracker) {
+	static bool     held  = false;
+	static uint32_t calls = 0;
+	if (held || (calls++ & 1023u) != 0) {
+		return;
+	}
+	if (!ChunkStats::RefreshPool()) {
+		return;
+	}
+	auto&      pool  = ChunkStats::Get();
+	const auto begin = pool.base.load(std::memory_order_relaxed);
+	const auto end   = pool.end.load(std::memory_order_relaxed);
+	ChunkFences::Setup(begin, pool.count.load(), pool.slot.load());
+	HeldRange::Set(begin, end);
+	// Pages already watched become CPU-dirty, which drops the watch; GPU-written pages keep theirs
+	// until the CPU reads them back.
+	tracker.MarkCleanAsCpuModified(begin, end - begin);
+	held = true;
+	std::printf("Chunk snapshot: holding GTA VI's command-chunk pool 0x%011" PRIx64 "+0x%" PRIx64
+	            " (%u x 0x%x): no write watch, per-draw copies of its read-only bindings\n",
+	            begin, end - begin, pool.count.load(), pool.slot.load());
+	std::fflush(stdout);
+}
+
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
@@ -1735,10 +1880,54 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			end               = written_past_read ? end : image_end;
 		}
 	}
-	if (!is_written && size <= CACHING_PAGESIZE &&
-	    (m_zero_copy.Empty() || !m_zero_copy.Intersects(vaddr, size)) &&
-	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
-	    m_memory_tracker.IsRegionCpuModified(vaddr, size) && (!image || written_past_read)) {
+	// KYTY_CHUNK_STATS=1: for ranges in GTA VI's command-chunk pool, which condition below keeps
+	// the stream copy from taking them (diagnostic only; the conditions are evaluated again).
+	const bool chunk_stats = ChunkStats::Enabled() && ChunkStats::InPool(vaddr, size);
+	if (chunk_stats) {
+		auto& stats = ChunkStats::Get();
+		stats.obtains_pool.fetch_add(1, std::memory_order_relaxed);
+		using ChunkStats::Skip;
+		auto reason = Skip::Count;
+		const bool copied = !is_written && HeldRange::Enabled() &&
+		                    HeldRange::Contains(vaddr, size) && size <= (uint64_t {1} << 20u);
+		if (!copied && (is_written || size > CACHING_PAGESIZE)) {
+			ChunkStats::NoteBinding(vaddr, size, is_written);
+		}
+		if (is_written) {
+			stats.obtains_pool_written.fetch_add(1, std::memory_order_relaxed);
+		} else if (copied) {
+			// Taken by the GTA VI chunk snapshot below; counted as streamed there.
+		} else if (size > CACHING_PAGESIZE) {
+			reason = Skip::TooLarge;
+		} else if (!m_zero_copy.Empty() && m_zero_copy.Intersects(vaddr, size)) {
+			reason = Skip::ZeroCopy;
+		} else if (m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+			reason = Skip::GpuModified;
+		} else if (!m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+			reason = Skip::NotCpuDirty;
+		} else if (image && !written_past_read) {
+			reason = Skip::Image;
+		}
+		if (reason != Skip::Count) {
+			stats.skips[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	// GTA VI (PPSA38500) chunk snapshot, heldRange.h: a read-only binding inside the held
+	// command-chunk pool is always copied, whatever buffer covers it and up to 1 MiB: its bytes are final once the game has
+	// recorded the draw, and its pages are never watched (RefreshChunkHold).
+	constexpr uint64_t ChunkSnapshotMax = uint64_t {1} << 20u;
+	bool               snapshot         = false;
+	if (HeldRange::Enabled()) {
+		RefreshChunkHold(m_memory_tracker);
+		snapshot = !is_written && size <= ChunkSnapshotMax && (!image || written_past_read) &&
+		           HeldRange::Contains(vaddr, size) &&
+		           !m_memory_tracker.IsRegionGpuModified(vaddr, size);
+	}
+	if (snapshot ||
+	    (!is_written && size <= CACHING_PAGESIZE &&
+	     (m_zero_copy.Empty() || !m_zero_copy.Intersects(vaddr, size)) &&
+	     !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
+	     m_memory_tracker.IsRegionCpuModified(vaddr, size) && (!image || written_past_read))) {
 		// Within one draw window the guest has no signal to rewrite the range. A copy made in this
 		// tick at most an eighth of a lap ago is nearly a lap ahead of the ring's writes, like a
 		// fresh copy, even if the draw's preparation submits the tick.
@@ -1747,10 +1936,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (copy.vaddr == vaddr && copy.size == size && copy.window == m_draw_window &&
 		    copy.tick == tick &&
 		    m_stream_buffer.Position() - copy.position <= m_stream_buffer.Size() / 8) {
+			if (chunk_stats) ChunkStats::Get().streamed_pool.fetch_add(1, std::memory_order_relaxed);
+			if (snapshot) ChunkFences::Mark(m_memory_tracker, vaddr, tick);
 			return {&m_stream_buffer, copy.offset};
 		}
-		const auto alignment = std::max<uint64_t>(
+		auto alignment = std::max<uint64_t>(
 		    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
+		if (snapshot) {
+			// The pool's blocks are bound as storage buffers too.
+			alignment = std::max<uint64_t>(
+			    alignment,
+			    m_graphics.physical_device_properties.limits.minStorageBufferOffsetAlignment);
+		}
 		KYTY_PROFILER_BLOCK("ObtainBuffer::Stream");
 		auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
 		if (mapped != nullptr) {
@@ -1760,7 +1957,14 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			}
 			m_stream_buffer.Commit();
 			copy = {vaddr, size, m_draw_window, tick, offset, m_stream_buffer.Position()};
+			if (chunk_stats) ChunkStats::Get().streamed_pool.fetch_add(1, std::memory_order_relaxed);
+			if (snapshot) ChunkFences::Mark(m_memory_tracker, vaddr, tick);
 			return {&m_stream_buffer, offset};
+		}
+		if (chunk_stats) {
+			ChunkStats::Get()
+			    .skips[static_cast<size_t>(ChunkStats::Skip::StreamFull)]
+			    .fetch_add(1, std::memory_order_relaxed);
 		}
 	}
 

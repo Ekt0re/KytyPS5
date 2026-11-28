@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/faultStats.h"
+#include "graphics/host_gpu/heldRange.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
@@ -197,10 +198,12 @@ public:
 
 	// With hold_hot, pages the storm rule marked are reported but keep their dirty bit and stay
 	// unwatched, so the guest writes them without faulting; the caller uploads them again on every
-	// pass. Only for CPU-dirty bits, and never for a range the GPU is about to write.
+	// pass. Only for CPU-dirty bits, and never for a range the GPU is about to write. With
+	// hold_range, the pages of the held range (heldRange.h, GTA VI PPSA38500 only) are held the
+	// same way.
 	template <DirtySource source, bool clear, typename Func>
 	void ForEachModifiedRange(uint64_t offset, uint64_t size, Func&& func,
-	                          bool hold_hot = false) {
+	                          bool hold_hot = false, bool hold_range = false) {
 		const auto [start, end] = GetPageRange(offset, size);
 		auto&      bits         = GetBits<source>();
 		if (!bits.Any(start, end)) {
@@ -209,9 +212,18 @@ public:
 		if constexpr (clear) Changed();
 		RegionBits mask(bits, start, end);
 		if constexpr (clear) {
-			if (source == DirtySource::Cpu && hold_hot && m_storm != nullptr) {
+			const auto [held_first, held_last] =
+			    source == DirtySource::Cpu && hold_range ? HeldPages(start, end)
+			                                             : std::pair<size_t, size_t> {0, 0};
+			const bool storm = source == DirtySource::Cpu && hold_hot && m_storm != nullptr;
+			if (storm || held_first < held_last) {
 				RegionBits release(mask);
-				HoldHotPages(mask, release);
+				if (storm) {
+					HoldHotPages(mask, release);
+				}
+				if (held_first < held_last) {
+					release.UnsetRange(held_first, held_last);
+				}
 				for (const auto [first, last]: release) {
 					bits.UnsetRange(first, last);
 				}
@@ -233,6 +245,26 @@ public:
 	TrackingSpinLock lock;
 
 private:
+	// The pages of [start, end) inside the held range, as [first, last) page indexes.
+	[[nodiscard]] std::pair<size_t, size_t> HeldPages(size_t start, size_t end) const {
+		const auto [begin, finish] = HeldRange::Get();
+		if (begin == finish) {
+			return {0, 0};
+		}
+		const uint64_t region_end = m_cpu_addr + TRACKER_REGION_SIZE;
+		if (finish <= m_cpu_addr || begin >= region_end) {
+			return {0, 0};
+		}
+		// Whole pages only: a page that is partly outside the range stays watched.
+		const uint64_t lo    = begin > m_cpu_addr ? begin - m_cpu_addr : 0;
+		const uint64_t hi    = (finish < region_end ? finish : region_end) - m_cpu_addr;
+		const size_t   first = static_cast<size_t>((lo + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE);
+		const size_t   last  = static_cast<size_t>(hi / TRACKER_PAGE_SIZE);
+		const size_t   from  = first > start ? first : start;
+		const size_t   to    = last < end ? last : end;
+		return from < to ? std::pair<size_t, size_t> {from, to} : std::pair<size_t, size_t> {0, 0};
+	}
+
 	// Per page: faults counted in the current window, and the hold of a marked page. Frames are
 	// kept modulo 2^16; the window and the hold are at most 30000 frames.
 	struct PageStorm {
