@@ -27,6 +27,23 @@ namespace Common::GuestFaultPcs {
 	return enabled;
 }
 
+// KYTY_PRODUCER_CENSUS=1 (diagnostic, off by default; cheap enough for attribution runs but not
+// for timing): every synchronous GPU->CPU download, whatever asked for it, is attributed to the
+// GPU writer of its first page (the writer table below) and summed per producer and per origin.
+// "[census]" lines every 10 s, cumulative, top 30 producers by wait time.
+[[nodiscard]] inline bool CensusEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PRODUCER_CENSUS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+// Writer tracking runs when either diagnostic is on.
+[[nodiscard]] inline bool WritersEnabled() noexcept {
+	return Enabled() || CensusEnabled();
+}
+
 struct Site {
 	uint64_t pc       = 0;
 	uint64_t ret[2]   = {0, 0};
@@ -224,6 +241,63 @@ inline void End(uint64_t elapsed_us) {
 		table.next_print = now + std::chrono::seconds(10);
 		PrintLocked(table);
 	}
+}
+
+// GPU thread only.
+struct CensusEntry {
+	uint64_t program = 0;
+	char     tag     = '?';
+	uint64_t downloads = 0, us = 0, bytes = 0;
+	uint64_t by_origin_us[8] {};
+	uint64_t by_origin_n[8] {};
+};
+
+struct Census {
+	std::unordered_map<uint64_t, CensusEntry> entries;
+	std::chrono::steady_clock::time_point     next_print = std::chrono::steady_clock::now() +
+	                                                   std::chrono::seconds(10);
+	uint64_t downloads = 0, us = 0;
+};
+
+inline Census g_census {};
+
+inline void CensusNote(const Writer& writer, uint32_t origin, uint64_t us, uint64_t bytes) {
+	auto&          census = g_census;
+	const uint64_t key    = writer.program * 131u + static_cast<uint8_t>(writer.tag);
+	auto&          entry  = census.entries[key];
+	entry.program         = writer.program;
+	entry.tag             = writer.tag;
+	entry.downloads++;
+	entry.us += us;
+	entry.bytes += bytes;
+	entry.by_origin_us[origin & 7u] += us;
+	entry.by_origin_n[origin & 7u]++;
+	census.downloads++;
+	census.us += us;
+	const auto now = std::chrono::steady_clock::now();
+	if (now < census.next_print) {
+		return;
+	}
+	census.next_print = now + std::chrono::seconds(10);
+	std::vector<const CensusEntry*> sorted;
+	for (const auto& [k, e]: census.entries) {
+		sorted.push_back(&e);
+	}
+	std::sort(sorted.begin(), sorted.end(),
+	          [](const CensusEntry* a, const CensusEntry* b) { return a->us > b->us; });
+	std::printf("[census] total downloads=%" PRIu64 " us=%" PRIu64 " producers=%zu "
+	            "(origins: other guest srt pm4 cmdwr args shader tex)\n",
+	            census.downloads, census.us, census.entries.size());
+	for (size_t i = 0; i < std::min<size_t>(sorted.size(), 30); i++) {
+		const auto& e = *sorted[i];
+		std::printf("[census] w=%c:%016" PRIx64 " n=%" PRIu64 " us=%" PRIu64 " bytes=%" PRIu64
+		            " us_by_origin=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
+		            "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "\n",
+		            e.tag, e.program, e.downloads, e.us, e.bytes, e.by_origin_us[0],
+		            e.by_origin_us[1], e.by_origin_us[2], e.by_origin_us[3], e.by_origin_us[4],
+		            e.by_origin_us[5], e.by_origin_us[6], e.by_origin_us[7]);
+	}
+	std::fflush(stdout);
 }
 
 } // namespace Common::GuestFaultPcs

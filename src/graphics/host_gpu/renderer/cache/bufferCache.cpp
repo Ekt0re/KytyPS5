@@ -29,6 +29,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
+#include <chrono>
 #include <algorithm>
 #include <cinttypes>
 #include <cstdlib>
@@ -336,6 +337,33 @@ template <bool async>
 void BufferCache::DownloadParts(std::vector<DownloadPart>& parts, uint64_t total_size,
                                 bool fuse) {
 	EXIT_IF(parts.empty() || total_size == 0);
+	// KYTY_PRODUCER_CENSUS=1: the wait of a synchronous download, charged to the GPU writer of its
+	// first copied page.
+	struct CensusScope {
+		bool                                  on = false;
+		Common::GuestFaultPcs::Writer         writer;
+		uint64_t                              bytes = 0;
+		std::chrono::steady_clock::time_point start;
+		~CensusScope() {
+			if (on) {
+				Common::GuestFaultPcs::CensusNote(
+				    writer, static_cast<uint32_t>(ReadbackOrigin::Current()),
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+				                              std::chrono::steady_clock::now() - start)
+				                              .count()),
+				    bytes);
+			}
+		}
+	} census;
+	if constexpr (!async) {
+		if (Common::GuestFaultPcs::CensusEnabled() && !parts.front().copies.empty()) {
+			census.on     = true;
+			census.writer = Common::GuestFaultPcs::LookupWriter(parts.front().buffer_address +
+			                                                    parts.front().copies.front().srcOffset);
+			census.bytes  = total_size;
+			census.start  = std::chrono::steady_clock::now();
+		}
+	}
 	auto download = m_download_buffer.MapDownload(total_size, 64);
 	for (auto& part: parts) {
 		for (auto& copy: part.copies) {
@@ -739,7 +767,7 @@ void BufferCache::RecordPendingWrites() {
 	}
 	const bool stats = SrtReadStats::Enabled();
 	if (stats && m_address_writes_pending) SrtReadStats::NoteAddressWrite();
-	if (Common::GuestFaultPcs::Enabled()) {
+	if (Common::GuestFaultPcs::WritersEnabled()) {
 		m_pending_writes.ForEach([this](uint64_t begin, uint64_t end) {
 			Common::GuestFaultPcs::NoteWriter(begin, end, m_gfpc_writer,
 			                                  m_gfpc_writer != 0 ? 'P' : 'D');
@@ -1015,7 +1043,17 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			if (!downloaded && !buffer.IsZeroCopy() && BatchReadback()) {
 				downloaded = DownloadWindowBatch(buffer_id, vaddr, size, {start, end});
 			} else if (!downloaded) {
+				const auto zc_start = std::chrono::steady_clock::now();
 				downloaded = DownloadBufferMemory<false>(buffer, start, end - start);
+				if (buffer.IsZeroCopy() && Common::GuestFaultPcs::CensusEnabled()) {
+					Common::GuestFaultPcs::CensusNote(
+					    Common::GuestFaultPcs::LookupWriter(vaddr),
+					    static_cast<uint32_t>(ReadbackOrigin::Current()),
+					    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+					                              std::chrono::steady_clock::now() - zc_start)
+					                              .count()),
+					    0);
+				}
 				if (downloaded) {
 					m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 				}
@@ -2459,7 +2497,7 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size) {
 			continue;
 		}
 		TouchBuffer(buffer);
-		if (Common::GuestFaultPcs::Enabled()) {
+		if (Common::GuestFaultPcs::WritersEnabled()) {
 			Common::GuestFaultPcs::NoteWriter(start, finish, 0, 'A');
 		}
 		Common::LabelGuard::NoteGpuWrite(start, finish);
