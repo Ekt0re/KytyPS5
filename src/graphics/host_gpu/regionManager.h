@@ -242,6 +242,25 @@ public:
 		}
 	}
 
+	// POOL_GPU_CLEAN (heldRange.h): ChangeState<Gpu, true> for every page of the range except the
+	// held ones. Called under the lock.
+	void MarkGpuModifiedExceptHeld(uint64_t offset, uint64_t size) {
+		const auto [start, end]         = GetPageRange(offset, size);
+		const auto [held_first, held_last] = HeldPages(start, end);
+		if (held_first >= held_last) {
+			ChangeState<DirtySource::Gpu, true>(offset, size);
+			return;
+		}
+		if (start < held_first) {
+			ChangeState<DirtySource::Gpu, true>(start * TRACKER_PAGE_SIZE,
+			                                    (held_first - start) * TRACKER_PAGE_SIZE);
+		}
+		if (held_last < end) {
+			ChangeState<DirtySource::Gpu, true>(held_last * TRACKER_PAGE_SIZE,
+			                                    (end - held_last) * TRACKER_PAGE_SIZE);
+		}
+	}
+
 	TrackingSpinLock lock;
 
 private:

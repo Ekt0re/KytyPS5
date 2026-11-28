@@ -24,6 +24,8 @@
 //
 // On by default for that title and version only: the pool is found through the game's own
 // globals at fixed eboot addresses (chunkStats.h). KYTY_CHUNK_SNAPSHOT=0 turns it off.
+#include "common/runtimeToggles.h"
+
 namespace Libs::Graphics::HeldRange {
 
 inline std::atomic<uint64_t> g_begin {0};
@@ -62,6 +64,30 @@ inline std::atomic<uint64_t> g_end {0};
 inline void Set(uint64_t begin, uint64_t end) {
 	g_end.store(end, std::memory_order_relaxed);
 	g_begin.store(begin, std::memory_order_release);
+}
+
+// POOL_GPU_CLEAN (GTA VI only, KYTY_GAME_PATCH_POOL_GPU_CLEAN=1, runtime toggle pool_gpu_clean):
+// a GPU-written binding that covers the held pool does not make its pages GPU-dirty. The game
+// builds no command buffer on the GPU and copies constant blocks into its chunks on the CPU (engine
+// notes 9.7.9), so the GPU writes nothing there; but InstanceCulling and other programs bind ranges
+// of the device heap that cover the pool, and marking those pages GPU-written made every later CPU
+// write of commands (the Agc packet writers at chunk+0x80) and every PM4 read of the chunk wait
+// for a copy-back. Held pages then stay CPU-dirty (uploaded on use) instead.
+[[nodiscard]] inline bool KeepPoolCpuOwned() {
+	static const bool requested = [] {
+		const char* value = std::getenv("KYTY_GAME_PATCH_POOL_GPU_CLEAN");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (!requested || !Enabled()) {
+		return false;
+	}
+	// The toggle file is re-read at most every 512th call (its Find takes a mutex).
+	static std::atomic<uint32_t> calls {0};
+	static std::atomic<bool>     on {true};
+	if (Common::RuntimeToggles::Enabled() && (calls.fetch_add(1, std::memory_order_relaxed) & 511u) == 0) {
+		on.store(Common::RuntimeToggles::Find("pool_gpu_clean") != 0, std::memory_order_relaxed);
+	}
+	return on.load(std::memory_order_relaxed);
 }
 
 } // namespace Libs::Graphics::HeldRange

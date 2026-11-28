@@ -2265,11 +2265,30 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	if (is_written) {
 		KYTY_PROFILER_BLOCK("ObtainBuffer::NoteWrite");
-		m_gpu_modified_ranges.Add(vaddr, size);
-		m_pending_writes.Add(vaddr, size);
-		m_sync_windows[m_guest_queue].writes.Add(vaddr, size);
-		ForgetColorMetadataChecks(vaddr, size);
-		NoteRecentWrite(vaddr, size);
+		// POOL_GPU_CLEAN (heldRange.h): the held chunk pool inside a written range is not noted as
+		// GPU-written (the memory tracker keeps those pages CPU-owned too).
+		const auto note = [&](uint64_t begin, uint64_t bytes) {
+			m_gpu_modified_ranges.Add(begin, bytes);
+			m_pending_writes.Add(begin, bytes);
+			m_sync_windows[m_guest_queue].writes.Add(begin, bytes);
+			ForgetColorMetadataChecks(begin, bytes);
+			NoteRecentWrite(begin, bytes);
+		};
+		const auto [held_begin, held_end] = HeldRange::Get();
+		if (held_begin != held_end && vaddr < held_end && vaddr + size > held_begin &&
+		    HeldRange::KeepPoolCpuOwned()) {
+			// Whole pages only, as the tracker holds them.
+			const auto lo = Common::AlignUp(held_begin, TRACKER_PAGE_SIZE);
+			const auto hi = Common::AlignDown(held_end, TRACKER_PAGE_SIZE);
+			if (vaddr < lo) note(vaddr, std::min(vaddr + size, lo) - vaddr);
+			if (vaddr + size > hi) {
+				const auto from = std::max(vaddr, hi);
+				note(from, vaddr + size - from);
+			}
+			if (lo >= hi) note(vaddr, size);
+		} else {
+			note(vaddr, size);
+		}
 	}
 	return {&buffer, buffer.Offset(vaddr)};
 }
