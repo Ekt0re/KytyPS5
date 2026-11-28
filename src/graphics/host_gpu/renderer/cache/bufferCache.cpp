@@ -675,6 +675,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	}
 	// KYTY_INPLACE_READBACK=1 maps game buffers when the device has host-visible VRAM. Eligible
 	// synchronous reads then bypass detached copies; every other buffer keeps the normal path.
+	// Mapping cost (KYTY_INPLACE_READBACK=1 only): every non-zero-copy buffer is kept mapped, which
+	// uses host virtual address space for its whole size, not extra device memory; a measured run
+	// mapped over 8,192 buffers. One host-read barrier per submission covers all of them.
 	if (const char* value = std::getenv("KYTY_INPLACE_READBACK"); value != nullptr && value[0] == '1') {
 		m_inplace_readback = true;
 		m_scheduler.SetInPlaceReadbackEnabled(true);
