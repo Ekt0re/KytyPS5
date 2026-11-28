@@ -481,53 +481,6 @@ bool Lookahead::Stale(uint64_t sequence) const {
 	       sequence + MaxAge < m_sequence.load(std::memory_order_relaxed);
 }
 
-// Which input of the program's newest job differs from what the command thread walks with: the
-// scan that queues jobs sees other registers than execution (counters, and the first cases logged).
-void Lookahead::NoteInputDifference(const LookaheadJob& job, const IR::SrtRuntime& runtime) {
-	const bool base   = job.shader_base != runtime.shader_base;
-	const bool args   = job.indirect_args_address != runtime.indirect_args_address;
-	const bool counts = !std::ranges::equal(job.WorkgroupCounts(), runtime.workgroup_counts);
-	uint32_t   words  = 0, first_word = UINT32_MAX;
-	if (job.user_data_count != runtime.user_data.size()) {
-		words = UINT32_MAX;
-	} else {
-		for (uint32_t i = 0; i < job.user_data_count; ++i) {
-			if (job.user_data[i] != runtime.user_data[i]) {
-				words++;
-				if (first_word == UINT32_MAX) first_word = i;
-			}
-		}
-	}
-	if (base) Add(Counter::LaDiffBase);
-	if (args) Add(Counter::LaDiffArgs);
-	if (counts) Add(Counter::LaDiffCounts);
-	if (words != 0) Add(Counter::LaDiffUserData);
-	if (!base && !args && !counts && words == 0) {
-		// The same inputs as its newest job: that job was used by an earlier op or dropped.
-		Add(Counter::LaDiffNone);
-		return;
-	}
-	static std::atomic<uint32_t> logged {0};
-	if (logged.fetch_add(1, std::memory_order_relaxed) >= 48) return;
-	std::fprintf(stderr,
-	             "[lookahead] inputs differ: shader %016" PRIx64 " base %d args %d counts %d (job %u,%u,%u"
-	             " run %u,%u,%u) user data words %u/%u first %u: job %08x run %08x\n",
-	             job.plan != nullptr ? job.plan->shader_hash : 0, base, args, counts,
-	             job.workgroup_counts[0], job.workgroup_counts[1], job.workgroup_counts[2],
-	             runtime.workgroup_counts.size() > 0 ? runtime.workgroup_counts[0] : 0u,
-	             runtime.workgroup_counts.size() > 1 ? runtime.workgroup_counts[1] : 0u,
-	             runtime.workgroup_counts.size() > 2 ? runtime.workgroup_counts[2] : 0u, words,
-	             job.user_data_count, first_word,
-	             first_word < job.user_data_count ? job.user_data[first_word] : 0u,
-	             first_word < runtime.user_data.size() ? runtime.user_data[first_word] : 0u);
-}
-
-bool Lookahead::Stale(uint64_t sequence) const {
-	return sequence + MaxLag < m_used_sequence.load(std::memory_order_relaxed) ||
-	       sequence + PassedMargin < m_position.load(std::memory_order_relaxed) ||
-	       sequence + MaxAge < m_sequence.load(std::memory_order_relaxed);
-}
-
 size_t Lookahead::PurgePassed() {
 	size_t dropped = 0;
 	// Passed or too old, or (full) the oldest: resolutions nobody takes must not block the helpers.
