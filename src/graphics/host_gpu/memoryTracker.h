@@ -105,12 +105,18 @@ public:
 	                        UploadFunc&& upload_func) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
+		// POOL_GPU_CLEAN (heldRange.h): written ranges keep the held pool CPU-owned too.
+		const bool pool_clean = is_written && HeldRange::KeepPoolCpuOwned();
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			if (!is_written && !manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
 				return;
 			}
 			manager->lock.lock();
 			// Held pages (heldRange.h) stay CPU-dirty, except for a range the GPU is about to write.
+			// POOL_GPU_CLEAN: a written binding uploads and releases the held pages as before (they
+			// become clean and write-watched: the next CPU write takes a plain write fault), but
+			// they are not marked GPU-written below, so nothing copies them back. Keeping them
+			// CPU-dirty instead made every later pass over the heap upload the whole pool again.
 			manager->ForEachModifiedRange<DirtySource::Cpu, true>(
 			    offset, bytes, range_func, !is_written && Common::FaultStats::StormEnabled(),
 			    !is_written);
@@ -121,8 +127,12 @@ public:
 		upload_func();
 		if (is_written) {
 			Iterate<false>(vaddr, size,
-			               [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-				               manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
+			               [pool_clean](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+				               if (pool_clean) {
+					               manager->MarkGpuModifiedExceptHeld(offset, bytes);
+				               } else {
+					               manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
+				               }
 				               manager->lock.unlock();
 			               });
 		}
