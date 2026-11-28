@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/hotReadbackTable.h"
+#include "graphics/host_gpu/renderer/cache/readbackPiggyback.h"
 #include "graphics/host_gpu/renderer/cache/readbackBatch.h"
 #include "graphics/host_gpu/renderer/cache/recentGpuWrites.h"
 
@@ -237,6 +238,81 @@ void TestReadbackPath() {
 	      "without the copy queue and fusion it is a detached submission");
 }
 
+// The collector's device work is injected: it decides nothing about ranges, only whether a host
+// buffer can be copied and how many bytes the copy adds. That is enough to drive the exact range,
+// budget and tick rules of CollectPiggybackDownloads on the host.
+struct PiggybackOps : Libs::Graphics::ReadbackPiggyback::Ops {
+	uint64_t estimate = 0x40;
+	bool     accept   = true;
+	bool     download = true;
+	std::vector<std::pair<uint64_t, uint64_t>> calls;
+
+	[[nodiscard]] uint64_t Estimate(uint64_t, uint64_t) const override { return estimate; }
+	[[nodiscard]] bool     Accept(uint64_t, uint64_t, bool) const override { return accept; }
+	bool Download(uint64_t address, uint64_t size, bool, uint64_t& total_size) override {
+		calls.emplace_back(address, size);
+		if (!download) return false;
+		// The real download copies the estimated number of bytes, not the guest range length.
+		total_size += estimate;
+		return true;
+	}
+};
+
+void TestPiggybackCollector() {
+	using namespace Libs::Graphics;
+	using ReadbackPiggyback::Collect;
+
+	HotReadbackTable                  hots;
+	RecentGpuWriteRing                writes;
+	std::vector<ReadbackBatch::Range> windows;
+	uint64_t                          total = 0;
+	PiggybackOps                      ops;
+	const auto                 no_tick = [] { return uint64_t {0}; };
+	const auto                 tick5   = [] { return uint64_t {5}; };
+
+	hots.Note(0x1000, 0x40, 7);
+	Check(Collect(ops, hots, writes, 7, no_tick, windows, total, MaxHotReadbackBytes) == 1,
+	      "a hot range is piggybacked");
+	Check(windows.size() == 1 && windows[0].begin == 0x1000 && windows[0].end == 0x1040,
+	      "the collected window is {begin, end}, not {address, size}");
+	Check(windows[0].Size() == 0x40 && total == 0x40, "the window and byte total agree");
+
+	// A second hot range that does not fit the remaining budget is left out.
+	hots.Note(0x2000, 0x100, 7);
+	ops.calls.clear();
+	windows.clear();
+	total = 0;
+	ops.estimate = 0x100;
+	Check(Collect(ops, hots, writes, 7, no_tick, windows, total, 0x180) == 1,
+	      "the budget admits one of two ranges");
+	Check(windows.size() == 1 && total == 0x100, "a range over the remaining budget is skipped");
+	Check(ops.calls.size() == 1 && ops.calls[0].first == 0x1000,
+	      "the rejected range was never downloaded");
+
+	// Recent writes are only considered when the GPU has reported a tick. The ring rounds them
+	// out to tracker pages; a write newer than that tick is not finished yet.
+	writes.Note(0x5000, 0x10, 5);
+	writes.Note(0x7000, 0x10, 9);
+	hots         = HotReadbackTable {};
+	windows.clear();
+	total        = 0;
+	ops.estimate = 0x1000;
+	Check(Collect(ops, hots, writes, 9, no_tick, windows, total, MaxHotReadbackBytes) == 0,
+	      "an unknown writer tick rejects every recent write");
+	Check(windows.empty() && total == 0, "no submission and wait happens for rejected writes");
+	Check(Collect(ops, hots, writes, 9, tick5, windows, total, MaxHotReadbackBytes) == 1,
+	      "finished writes are collected once the tick is known");
+	Check(windows.size() == 1 && windows[0].begin == 0x5000 && windows[0].end == 0x6000,
+	      "an unfinished write is left out and the finished one is a tracker page");
+
+	// A window already in the batch claims its range, so the write is not collected twice.
+	windows.clear();
+	windows.push_back({0x5000, 0x6000});
+	total = 0;
+	Check(Collect(ops, hots, writes, 9, tick5, windows, total, MaxHotReadbackBytes) == 0,
+	      "a range already in the batch is not piggybacked again");
+}
+
 int main() {
 	TestInPlaceReadbackPath();
 	TestReadbackPath();
@@ -248,6 +324,7 @@ int main() {
 	TestNeighbourHistory();
 	TestHotReadbackTable();
 	TestRecentGpuWriteRing();
+	TestPiggybackCollector();
 	std::printf("ReadbackBatchTests: all passed\n");
 	return 0;
 }
