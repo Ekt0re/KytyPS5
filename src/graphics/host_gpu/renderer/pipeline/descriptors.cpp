@@ -1019,7 +1019,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				SrtGpuForward::Add(SrtGpuForward::Counter::Copied, word_copies.size());
 			}
 		}
-		if (SrtGpuForward::EnvMode() != SrtGpuForward::Mode::Off) {
+		if (SrtGpuForward::EnvMode() != SrtGpuForward::Mode::Off ||
+		    SrtGpuForward::BranchEnvMode() != SrtGpuForward::Mode::Off) {
 			uint64_t checked = 0;
 			const auto mismatches = m_context.GetBufferCache().PollGpuWordChecks(&checked);
 			SrtGpuForward::Report(checked, mismatches);
