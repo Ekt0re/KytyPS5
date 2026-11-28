@@ -139,6 +139,8 @@ public:
 	// Runtime switch (toggle lookahead): off drops everything queued and resolved.
 	void SetActive(bool active);
 	[[nodiscard]] bool Active() const { return m_active.load(std::memory_order_relaxed); }
+	// Helpers that resolve (0 = all; toggle lookahead_one=1 gives 1).
+	void SetHelperLimit(uint32_t limit);
 	// Heap rows for walks ahead (set before jobs are queued).
 	void SetRowPeek(PeekRows peek, void* context);
 	// Whether the command thread's walks get an image heap (set before jobs are queued).
@@ -251,6 +253,7 @@ private:
 	std::atomic<PeekRows> m_peek_rows {nullptr};
 	std::atomic<void*>    m_peek_context {nullptr};
 	std::atomic<bool>     m_image_heap_present {false};
+	std::atomic<uint32_t> m_helper_limit {UINT32_MAX};
 	std::atomic<uint64_t> m_position {0}; // First job sequence of the submission executing.
 	std::deque<std::pair<uint64_t, uint64_t>> m_submissions; // (serial, first sequence); queue mutex.
 

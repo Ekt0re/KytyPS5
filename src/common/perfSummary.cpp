@@ -72,7 +72,8 @@ constexpr std::array<const char*, N> g_names = {
     "mesh_ind_gpu", "mesh_ind_gpu_records", "mesh_ind_gpu_passes",
     "la_miss_heap", "la_miss_pending", "la_miss_inputs", "la_waits", "la_wait_us", "la_cancelled",
     "la_unpublished", "la_heap_uses", "la_diff_base", "la_diff_args", "la_diff_counts",
-    "la_diff_user_data", "la_diff_none",
+    "la_diff_user_data", "la_diff_none", "la_resolve_bytes", "la_helper_minflt", "la_helper_majflt",
+    "la_helper_nivcsw", "la_helper_segv",
 };
 
 struct Sample {

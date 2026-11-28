@@ -14,6 +14,7 @@
 
 #if defined(__linux__)
 #include <pthread.h>
+#include <sys/resource.h>
 #endif
 
 namespace Libs::Graphics {
@@ -39,6 +40,7 @@ struct LoggedReader {
 			return false;
 		}
 		self.log->AddRange(address, values);
+		Add(Counter::LaResolveBytes, values.size_bytes());
 		return true;
 	}
 };
@@ -184,6 +186,12 @@ void Lookahead::Executing(uint64_t serial) {
 		m_position.store(first, std::memory_order_relaxed);
 		m_submissions.erase(m_submissions.begin(), found);
 	}
+	m_queue_ready.notify_all();
+}
+
+void Lookahead::SetHelperLimit(uint32_t limit) {
+	const auto count = static_cast<uint32_t>(m_helpers.size());
+	m_helper_limit.store(limit == 0 ? count : std::min(limit, count), std::memory_order_relaxed);
 	m_queue_ready.notify_all();
 }
 
@@ -554,13 +562,26 @@ void Lookahead::Run(const std::stop_token& stop, uint32_t index) {
 			std::unique_lock lock(m_queue_mutex);
 			for (;;) {
 				if (stop.stop_requested()) return;
-				if (PopJob(job, true)) break;
+				// Toggle lookahead_one=1: only the first helper resolves (A/B of helper count).
+				if (index < m_helper_limit.load(std::memory_order_relaxed) && PopJob(job, true)) break;
 				// Woken by new jobs and by execution moving on; the timeout covers a window
 				// opened by neither (a submission the scan did not register).
 				m_queue_ready.wait_for(lock, std::chrono::milliseconds(2));
 			}
 		}
+#if defined(__linux__)
+		// Page faults the helper takes while resolving (KYTY_LOOKAHEAD stats).
+		rusage before {};
+		getrusage(RUSAGE_THREAD, &before);
+#endif
 		ResolveOne(helper, std::move(job), &stop);
+#if defined(__linux__)
+		rusage after {};
+		getrusage(RUSAGE_THREAD, &after);
+		Add(Counter::LaHelperMinorFaults, static_cast<uint64_t>(after.ru_minflt - before.ru_minflt));
+		Add(Counter::LaHelperMajorFaults, static_cast<uint64_t>(after.ru_majflt - before.ru_majflt));
+		Add(Counter::LaHelperSwitches, static_cast<uint64_t>(after.ru_nivcsw - before.ru_nivcsw));
+#endif
 	}
 }
 

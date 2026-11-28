@@ -219,6 +219,11 @@ enum class Counter {
 	LaDiffCounts,   // ... other workgroup counts,
 	LaDiffUserData, // ... other user data.
 	LaDiffNone,     // ... the same inputs (that job was used or dropped already).
+	LaResolveBytes,      // Guest bytes the helpers read through the walk's memory callback.
+	LaHelperMinorFaults, // Minor page faults the helper threads took while resolving (Linux).
+	LaHelperMajorFaults, // Major page faults ... (Linux).
+	LaHelperSwitches,    // Involuntary context switches of helpers while resolving (Linux).
+	LaHelperSegv,        // Walker loads of walks ahead served by the exception handler (a fault each).
 	Count
 };
 
