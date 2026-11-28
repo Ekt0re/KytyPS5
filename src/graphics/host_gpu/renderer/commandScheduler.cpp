@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "common/assert.h"
+#include "common/cpuReplay.h"
 #include "common/debugCounters.h"
 #include "common/perfSummary.h"
 #include "common/profiler.h"
@@ -151,8 +152,9 @@ void CommandScheduler::EndDetached() {
 		Common::PerfSummary::ScopedMicros timer(Common::PerfSummary::Counter::RbSubmitUs);
 		Common::LockGuard lock(m_graphics.queue_mutex);
 		vk::SubmitInfo    submit_info {};
-		submit_info.commandBufferCount = 1;
-		submit_info.pCommandBuffers    = &m_detached_command;
+		const bool        null_gpu = Common::NullGpu::Enabled();
+		submit_info.commandBufferCount = null_gpu ? 0 : 1;
+		submit_info.pCommandBuffers    = null_gpu ? nullptr : &m_detached_command;
 		result = m_graphics.queue.submit(1, &submit_info, m_detached_fence);
 	}
 	RequireVulkanSuccess(result, "submit detached command buffer");
@@ -160,6 +162,7 @@ void CommandScheduler::EndDetached() {
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::RbSubmits);
 	{
 		Common::PerfSummary::ScopedMicros timer(Common::PerfSummary::Counter::RbWaitUs);
+		const Common::CpuPhases::Scope    phase(Common::CpuPhases::Phase::Wait);
 		// The signal of a queue-submission fence also covers every batch submitted earlier on
 		// this queue.
 		RequireVulkanSuccess(
@@ -189,6 +192,7 @@ void CommandScheduler::EndDetachedWithCurrent() {
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::RbSubmits);
 	{
 		Common::PerfSummary::ScopedMicros timer(Common::PerfSummary::Counter::RbWaitUs);
+		const Common::CpuPhases::Scope    phase(Common::CpuPhases::Phase::Wait);
 		// The detached batch comes first in the submission: its signal does not wait for the
 		// open command buffer behind it, but it does follow every batch submitted earlier.
 		vk::SemaphoreWaitInfo wait_info {};
@@ -257,8 +261,9 @@ void CommandScheduler::EndCopyQueue() {
 	submit_info.waitSemaphoreCount = 1;
 	submit_info.pWaitSemaphores    = &wait_semaphore;
 	submit_info.pWaitDstStageMask  = &wait_stage;
-	submit_info.commandBufferCount = 1;
-	submit_info.pCommandBuffers    = &m_copy_command;
+	const bool null_gpu            = Common::NullGpu::Enabled();
+	submit_info.commandBufferCount = null_gpu ? 0 : 1;
+	submit_info.pCommandBuffers    = null_gpu ? nullptr : &m_copy_command;
 	vk::Result result;
 	{
 		Common::PerfSummary::ScopedMicros timer(Common::PerfSummary::Counter::RbSubmitUs);
@@ -274,6 +279,7 @@ void CommandScheduler::EndCopyQueue() {
 	{
 		Common::PerfSummary::ScopedMicros timer(Common::PerfSummary::Counter::RbWaitUs);
 		Common::PerfSummary::ScopedMicros path_timer(Common::PerfSummary::Counter::RbCqFenceUs);
+		const Common::CpuPhases::Scope    phase(Common::CpuPhases::Phase::Wait);
 		result = m_graphics.device.waitForFences(1, &m_copy_fence, VK_TRUE, UINT64_MAX);
 		if (result == vk::Result::eErrorDeviceLost) {
 			GpuBreadcrumbs::ReportDeviceLost(m_graphics, "copy-queue wait");
@@ -585,6 +591,12 @@ vk::Result QueueSubmit(vk::Queue queue, const SubmitInfo& submit, const vk::Comm
 	submit_info.pCommandBuffers      = buffers;
 	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
+	// CPU-only replay: the batches keep their waits and signals, the recorded buffers stay unrun.
+	const bool null_gpu = Common::NullGpu::Enabled();
+	if (null_gpu) {
+		submit_info.commandBufferCount = 0;
+		submit_info.pCommandBuffers    = nullptr;
+	}
 
 	if (prefix_buffer == nullptr) {
 		return queue.submit(1, &submit_info, nullptr);
@@ -596,8 +608,8 @@ vk::Result QueueSubmit(vk::Queue queue, const SubmitInfo& submit, const vk::Comm
 	prefix_timeline.pSignalSemaphoreValues    = &prefix_value;
 	std::array<vk::SubmitInfo, 2> batches {};
 	batches[0].pNext                = &prefix_timeline;
-	batches[0].commandBufferCount   = 1;
-	batches[0].pCommandBuffers      = prefix_buffer;
+	batches[0].commandBufferCount   = null_gpu ? 0 : 1;
+	batches[0].pCommandBuffers      = null_gpu ? nullptr : prefix_buffer;
 	batches[0].signalSemaphoreCount = 1;
 	batches[0].pSignalSemaphores    = &prefix_semaphore;
 	batches[1]                      = submit_info;
@@ -630,6 +642,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 
 uint64_t CommandScheduler::SubmitWith(SubmitInfo submit, const DetachedPrefix* prefix) {
 	EXIT_IF(m_command.IsInvalid());
+	const Common::CpuPhases::Scope phase(Common::CpuPhases::Phase::Submit);
 	if (m_submit_hook != nullptr) {
 		m_submit_hook(m_submit_hook_data);
 	}

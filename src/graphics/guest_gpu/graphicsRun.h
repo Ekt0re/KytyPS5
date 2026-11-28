@@ -81,6 +81,21 @@ public:
 	void SetPacketLimit(uint32_t queue_id, uint64_t limit) noexcept {
 		m_packet_limit[queue_id].store(limit, std::memory_order_release);
 	}
+	// CPU-only replay: memory the GPU would have written (labels its work stores, read back in
+	// the game) never changes, so a queue polling it waits forever. Each token releases one
+	// failing WAIT_REG_MEM of a queue that is still below its packet limit (the recorded run had
+	// passed that packet by then). The replay hands out tokens when the GPU thread is stalled.
+	void SetWaitReleases(uint32_t count) noexcept {
+		m_wait_releases.store(count, std::memory_order_release);
+	}
+	[[nodiscard]] uint64_t ReleasedWaits() const noexcept {
+		return m_released_waits.load(std::memory_order_acquire);
+	}
+	// Suspend points the GPU thread has executed (SuspendPoint blocks until the previous one ran).
+	[[nodiscard]] uint64_t SuspendPointsDone() const noexcept {
+		return m_suspend_points_done.load(std::memory_order_acquire);
+	}
+	bool TakeWaitRelease(uint32_t queue_id) noexcept;
 	// One line per queue with unfinished commands: the packet it stands at. For diagnostics.
 	[[nodiscard]] std::string DescribeUnfinished();
 
@@ -131,6 +146,9 @@ private:
 	bool                                           m_stopping          = false;
 	bool                                           m_shutdown_complete = false;
 	std::binary_semaphore                          m_suspend_point_ready {1};
+	std::atomic<uint64_t>                          m_suspend_points_done {0};
+	std::atomic<uint32_t>                          m_wait_releases {0};
+	std::atomic<uint64_t>                          m_released_waits {0};
 	// The compute registers each queue's submitted commands leave, as Prescan sees them.
 	std::mutex                                     m_prescan_mutex;
 	uint64_t                                       m_ahead_next_id = 0; // m_queue_mutex

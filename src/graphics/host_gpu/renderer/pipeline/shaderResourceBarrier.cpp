@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 
+#include "common/cpuReplay.h"
+
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/barrierTracker.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -113,6 +115,7 @@ void RecordTrackedBarrier(vk::CommandBuffer vk_buffer, BarrierDecision barrier,
                           vk::PipelineStageFlags source_stages,
                           vk::PipelineStageFlags destination_stages,
                           vk::AccessFlags destination_access, bool writes_memory) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Barriers);
 	if (barrier == BarrierDecision::None) return;
 	vk::MemoryBarrier memory {};
 	switch (barrier) {
@@ -154,6 +157,7 @@ void RecordTrackedBarrier(vk::CommandBuffer vk_buffer, BarrierDecision barrier,
 
 void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages,
                          bool writes_memory, const ShaderBarrierOptions& options) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Barriers);
 	if (options.tracker == nullptr) {
 		const vk::MemoryBarrier barrier {
 		    .srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
@@ -188,6 +192,7 @@ void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags sou
 void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
                               vk::PipelineStageFlags destination_stages,
                               const ShaderBarrierOptions& options) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Barriers);
 	if (options.tracker != nullptr) {
 		EXIT_IF(options.accesses == nullptr);
 		RecordTrackedBarrier(vk_buffer, options.tracker->BeforeDispatch(*options.accesses),
@@ -203,6 +208,7 @@ void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
 }
 
 void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Barriers);
 	const auto barrier = MakeShaderWriteDependency();
 	vk_buffer.pipelineBarrier(source_stages,
 	                          vk::PipelineStageFlagBits::eComputeShader |

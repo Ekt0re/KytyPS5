@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+
+#include "common/cpuReplay.h"
 #include "graphics/host_gpu/renderer/renderFix.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
 #include "graphics/host_gpu/renderer/cache/imageChurnStats.h"
@@ -1854,6 +1856,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Texture);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::TextureLookups);
 	ValidateImageDesc(desc);
 	EXIT_IF(desc.info.data.Empty());

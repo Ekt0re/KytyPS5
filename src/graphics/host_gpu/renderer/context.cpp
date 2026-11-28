@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/cpuReplay.h"
 #include "common/common.h"
 #include "common/profiler.h"
 #include "common/threads.h"
@@ -59,6 +60,7 @@ vk::CommandBuffer CommandBuffer::DispatchHandle() const noexcept {
 }
 
 void CommandBuffer::OrderDispatches() const noexcept {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Barriers);
 	if (auto* tracker = GetBarrierTracker()) {
 		ShaderAccessBarrier(m_buffer, vk::PipelineStageFlagBits::eComputeShader,
 		                    tracker->HasPendingWrites(),

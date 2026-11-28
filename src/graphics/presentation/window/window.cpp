@@ -844,7 +844,11 @@ static void WindowCreate(WindowContext& context) {
 	// thread from answering window messages for a long time right afterwards, so another process
 	// cannot restyle the window then.
 	const char* hidden_env    = std::getenv("KYTY_HIDDEN_WINDOW");
-	const bool  hidden_window = hidden_env != nullptr && hidden_env[0] != '\0' && hidden_env[0] != '0';
+	// A CPU-only frame replay (KYTY_REPLAY_CPU_ONLY=1) renders and presents nothing: its window is
+	// created hidden and never shown.
+	const char* cpu_only_env  = std::getenv("KYTY_REPLAY_CPU_ONLY");
+	const bool  cpu_only      = cpu_only_env != nullptr && cpu_only_env[0] != '\0' && cpu_only_env[0] != '0';
+	const bool  hidden_window = (hidden_env != nullptr && hidden_env[0] != '\0' && hidden_env[0] != '0') || cpu_only;
 	if (hidden_window) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_HIDDEN | SDL_WINDOW_UTILITY | SDL_WINDOW_NOT_FOCUSABLE);
 		SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
@@ -855,7 +859,7 @@ static void WindowCreate(WindowContext& context) {
 		EXIT("%s\n", SDL_GetError());
 	}
 
-	if (hidden_window) {
+	if (hidden_window && !cpu_only) {
 		// Alpha 1 of 255, not 0: the window stays a normal presentation target.
 		SDL_SetWindowOpacity(context.window, 1.5f / 255.0f);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

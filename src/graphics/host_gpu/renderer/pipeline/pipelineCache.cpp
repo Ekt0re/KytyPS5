@@ -1,4 +1,6 @@
 #include "common/compilePause.h"
+
+#include "common/cpuReplay.h"
 #include "common/perfSummary.h"
 #include "common/shaderCompileStatus.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -499,6 +501,7 @@ private:
 bool PipelineCache::Program::Materialize(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                          ShaderRecompiler::IR::MemoryChangeSource* memory_changes,
                                          Lookahead* lookahead) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Walk);
 	using Common::PerfSummary::Add;
 	using Common::PerfSummary::Counter;
 	resources.gpu_forward.clear();
@@ -1113,6 +1116,7 @@ void PipelineCache::RecordKeepGoingFailure(uint64_t hash, ShaderType stage, std:
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Program);
 	static const bool keep_going  = KeepGoingEnabled();
 	static const bool skip_failed = keep_going || std::getenv("KYTY_SKIP_FAILED_SHADERS") != nullptr;
 	// Off: exactly the old path, where a compile failure ends the process unless the caller
@@ -2728,6 +2732,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                      ShaderComputeInputInfo&      input_info) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Program);
 	UpdateWalkerGuard();
 	UpdateLookahead();
 	MergeReplayed();
@@ -2760,6 +2765,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
                                                             const DrawRenderState& state,
                                                             const DrawTargets&     targets,
                                                             bool wait, bool fast_first) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Pipeline);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::PipelineLookups);
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
@@ -3005,6 +3011,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
                                                            bool                          wait) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Pipeline);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::PipelineLookups);
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 

@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 
+#include "common/cpuReplay.h"
+
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/perfSummary.h"
@@ -130,6 +132,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
                                    vk::PipelineStageFlags2              destination_stage,
                                    std::optional<ImageSubresourceRange> range,
                                    bool                                 host_layout) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Barriers);
 	namespace Perf = Common::PerfSummary;
 	auto& state              = backing.state;
 	auto& subresource_states = backing.subresource_states;
