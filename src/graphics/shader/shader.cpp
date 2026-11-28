@@ -558,6 +558,10 @@ void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_
 		key.push_back(static_cast<uint32_t>(info.group_id[i]));
 	}
 	key.push_back(static_cast<uint32_t>(info.tg_size_en));
+	// The emitter selects workgroup or storage-buffer LDS from this bit. It follows from
+	// lds_size_dwords and the device limit (also in the store header), so one device does not
+	// split a program; the key alone says which storage a stored module was built for.
+	key.push_back(static_cast<uint32_t>(info.lds_storage));
 }
 
 ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context& context,
