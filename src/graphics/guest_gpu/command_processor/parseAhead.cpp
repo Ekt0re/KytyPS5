@@ -197,6 +197,7 @@ AheadStop ParseAhead::Walk(const Job& job, AheadState& state) {
 			op.kind          = kind;
 			op.opcode        = static_cast<uint8_t>(opcode);
 			op.speculative   = speculative;
+			op.feed          = job.feed;
 			op.packet_hash   = AheadPacketHash(packet, length);
 			op.regs          = state.Snapshot();
 			if (opcode == Pm4::IT_DISPATCH_DIRECT && body.size() >= 4) {

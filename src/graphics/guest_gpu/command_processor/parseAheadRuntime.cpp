@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <thread>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -151,6 +153,12 @@ struct ExecStats {
 
 struct Runtime {
 	AheadFeed                   feed;
+	// feed mode: a pacer hands each op to the sink once the command thread is within `window`
+	// ops of it (resolutions made too far ahead are evicted before they are used).
+	Sink                        sink;
+	uint64_t                    window = 512;
+	std::atomic<bool>           pacer_stop {false};
+	std::thread                 pacer;
 	std::unique_ptr<ParseAhead> parse;
 	ExecStats                   exec;   // command thread only
 	ExecStats                   last;   // at the previous report
@@ -160,6 +168,35 @@ struct Runtime {
 };
 
 Runtime* g_runtime = nullptr;
+
+void Pace(Runtime& rt) {
+#if defined(__linux__)
+	pthread_setname_np(pthread_self(), "kyty_ahead_pacer");
+#endif
+	std::array<uint64_t, AheadFeed::QueueCount> fed {};
+	std::vector<AheadOp>                       ops(256);
+	while (!rt.pacer_stop.load(std::memory_order_relaxed)) {
+		bool any = false;
+		for (uint32_t queue = 0; queue < AheadFeed::QueueCount; queue++) {
+			const uint64_t produced = rt.feed.ProducedSeq(queue);
+			if (produced <= fed[queue]) continue;
+			const uint64_t retired = rt.feed.RetiredSeq(queue);
+			const uint64_t from    = std::max(fed[queue], retired);
+			const uint64_t limit   = retired + rt.window;
+			if (from >= limit) continue;
+			const size_t want = static_cast<size_t>(std::min<uint64_t>(limit - from, ops.size()));
+			const size_t n    = rt.feed.Read(queue, from, std::span(ops).first(want));
+			for (size_t i = 0; i < n; i++) {
+				rt.sink(ops[i], ops[i].feed);
+				fed[queue] = ops[i].seq;
+				ops[i].regs.reset();
+			}
+			if (n == 0) fed[queue] = std::max(fed[queue], retired);
+			any = any || n != 0;
+		}
+		if (!any) std::this_thread::sleep_for(std::chrono::microseconds(200));
+	}
+}
 
 void Report(Runtime& rt) {
 	const auto  now = std::chrono::steady_clock::now();
@@ -224,8 +261,14 @@ void Start(RenderContext& renderer, Sink sink) {
 	hooks.make_state = [&renderer](uint32_t queue) -> std::unique_ptr<AheadState> {
 		return std::make_unique<ParseAheadShadow>(renderer, queue);
 	};
-	if (GetMode() == Mode::Feed) hooks.on_op = std::move(sink);
 	rt->parse = std::make_unique<ParseAhead>(rt->feed, std::move(hooks));
+	if (GetMode() == Mode::Feed) {
+		// KYTY_PARSE_AHEAD_WINDOW (default 512): how far ahead of the command thread ops are fed.
+		const char* window = std::getenv("KYTY_PARSE_AHEAD_WINDOW");
+		rt->window         = window != nullptr ? std::strtoull(window, nullptr, 10) : 512;
+		rt->sink           = std::move(sink);
+		rt->pacer          = std::thread([rt] { Pace(*rt); });
+	}
 	// KYTY_PARSE_AHEAD_REWIND_MS (default 200): wait at unreleased rewinds (0: stop the submission).
 	const char* rewind = std::getenv("KYTY_PARSE_AHEAD_REWIND_MS");
 	rt->parse->SetRewindWait(std::chrono::milliseconds(rewind != nullptr ? std::atoi(rewind) : 200));
@@ -236,6 +279,8 @@ void Start(RenderContext& renderer, Sink sink) {
 
 void Stop() {
 	if (g_runtime == nullptr) return;
+	g_runtime->pacer_stop = true;
+	if (g_runtime->pacer.joinable()) g_runtime->pacer.join();
 	g_runtime->parse.reset();
 	// The runtime itself stays: the command thread may still look at the feed.
 }
