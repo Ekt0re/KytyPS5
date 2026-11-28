@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -41,24 +42,66 @@ struct LoggedReader {
 	}
 };
 
-// The image heap and the heap-row reports belong to the command thread. A walk that asks for
-// them is given up: declining changes what the walk produces.
-struct DecliningImageHeap final: IR::ImageHeapSource {
-	bool asked = false;
-	bool Acquire(const IR::ImageHeapRequest&, IR::ImageHeapView&) override {
-		asked = true;
-		return false;
+// The image heap belongs to the command thread. A walk ahead assumes the view the command thread
+// got last for the same request; the command thread repeats the acquisition and compares before
+// it uses the walk. A request it never acquired gives the walk up (declining would change what
+// the walk produces).
+struct PredictingImageHeap final: IR::ImageHeapSource {
+	using Predict = bool (*)(const void* self, const IR::ImageHeapRequest&, Lookahead::HeapUse&);
+	const void*              owner   = nullptr;
+	Predict                  predict = nullptr;
+	Lookahead::Resolution*   out     = nullptr;
+	bool                     unknown = false;
+	bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& view) override {
+		Lookahead::HeapUse use;
+		if (!predict(owner, request, use)) {
+			unknown = true;
+			return false;
+		}
+		auto& kept      = out->heap.emplace_back(std::move(use));
+		kept.request    = request;
+		view.slots      = kept.slots;
+		view.slot_count = kept.slot_count;
+		view.kinds      = kept.kinds;
+		return true;
 	}
 };
 
-struct DecliningHeapRows final: IR::HeapRowSource {
-	bool asked = false;
-	bool Acquire(uint64_t, uint32_t, uint64_t, IR::HeapRowView&) override {
-		asked = true;
-		return false;
+// Heap rows the GPU reported so far; the command thread acquires them again and compares. Rejects
+// are logged by the command thread when it uses the walk.
+struct PeekingHeapRows final: IR::HeapRowSource {
+	Lookahead::PeekRows    peek    = nullptr;
+	void*                  context = nullptr;
+	Lookahead::Resolution* out     = nullptr;
+	bool                   unknown = false;
+	bool Acquire(uint64_t shader, uint32_t source, uint64_t count, IR::HeapRowView& view) override {
+		if (peek == nullptr || !peek(context, shader, source, count, view)) {
+			unknown = true;
+			return false;
+		}
+		out->rows.push_back({.shader = shader, .source = source, .count = count,
+		                     .first = view.first, .rows = view.rows});
+		return view.first != UINT32_MAX;
 	}
-	void Reject(uint64_t, uint32_t, uint32_t, const IR::DescriptorValue&, std::string_view) override {}
+	void Reject(uint64_t shader, uint32_t source, uint32_t row, const IR::DescriptorValue& value,
+	            std::string_view reason) override {
+		out->rejects.push_back({.shader = shader, .source = source, .row = row, .value = value,
+		                        .reason = std::string(reason)});
+	}
 };
+
+uint32_t EnvNumber(const char* name, uint32_t fallback, uint32_t low, uint32_t high) {
+	const char* value = std::getenv(name);
+	if (value == nullptr || value[0] == 0) return fallback;
+	const auto parsed = std::strtoul(value, nullptr, 10);
+	return static_cast<uint32_t>(std::clamp<unsigned long>(parsed, low, high));
+}
+
+// How long the command thread waits for a helper that is resolving its inputs right now.
+uint32_t WaitMicros() {
+	static const uint32_t micros = EnvNumber("KYTY_LOOKAHEAD_WAIT_US", 100u, 0u, 5000u);
+	return micros;
+}
 
 // A program whose walks ahead fail this often, and never succeed, is not walked ahead again.
 constexpr uint32_t MaxFailuresWithoutSuccess = 8;
@@ -85,21 +128,85 @@ Lookahead::Mode Lookahead::EnvMode() {
 	return Mode::Off;
 }
 
-Lookahead::Lookahead(Mode mode, Hooks hooks, bool thread): m_mode(mode), m_hooks(hooks) {
+uint32_t Lookahead::EnvHelpers() {
+	return EnvNumber("KYTY_LOOKAHEAD_HELPERS", 4u, 1u, 16u);
+}
+
+Lookahead::Lookahead(Mode mode, Hooks hooks, bool thread, uint32_t helpers):
+    m_mode(mode), m_hooks(hooks) {
 	if (thread && mode != Mode::Off) {
-		m_thread = std::jthread([this](const std::stop_token& stop) { Run(stop); });
+		const auto count = helpers != 0 ? helpers : EnvHelpers();
+		for (uint32_t index = 0; index < count; ++index) {
+			m_helpers.push_back(std::make_unique<Helper>());
+		}
+		for (uint32_t index = 0; index < count; ++index) {
+			m_threads.emplace_back([this, index](const std::stop_token& stop) { Run(stop, index); });
+		}
 	}
 }
 
 Lookahead::~Lookahead() {
-	if (m_thread.joinable()) {
-		m_thread.request_stop();
-		{
-			std::scoped_lock lock(m_queue_mutex);
-		}
-		m_queue_ready.notify_all();
-		m_thread.join();
+	for (auto& thread: m_threads) thread.request_stop();
+	{
+		std::scoped_lock lock(m_queue_mutex);
 	}
+	m_queue_ready.notify_all();
+	m_table_space.notify_all();
+	for (auto& thread: m_threads) {
+		if (thread.joinable()) thread.join();
+	}
+}
+
+void Lookahead::SetRowPeek(PeekRows peek, void* context) {
+	m_peek_context.store(context, std::memory_order_relaxed);
+	m_peek_rows.store(peek, std::memory_order_release);
+}
+
+void Lookahead::SetImageHeapPresent(bool present) {
+	m_image_heap_present.store(present, std::memory_order_release);
+}
+
+size_t Lookahead::HeapKeyHash::operator()(const HeapKey& key) const noexcept {
+	const std::array<uint64_t, 6> words {key.base, key.size, key.step, key.first, key.count,
+	                                     reinterpret_cast<uint64_t>(key.root)};
+	return static_cast<size_t>(XXH3_64bits(words.data(), sizeof(words)));
+}
+
+Lookahead::HeapKey Lookahead::MakeHeapKey(const IR::ImageHeapRequest& request) {
+	return {.base  = request.base,
+	        .size  = request.size,
+	        .step  = request.step,
+	        .first = request.first,
+	        .count = request.count,
+	        .root  = request.root};
+}
+
+void Lookahead::NoteHeapView(const IR::ImageHeapRequest& request, const IR::ImageHeapView& view) {
+	const auto key  = MakeHeapKey(request);
+	const auto same = [&](const HeapUse& use) {
+		return use.slots == view.slots && use.slot_count == view.slot_count &&
+		       std::ranges::equal(use.kinds, view.kinds);
+	};
+	{
+		std::shared_lock lock(m_heap_mutex);
+		const auto found = m_heap_views.find(key);
+		if (found != m_heap_views.end() && same(found->second)) return;
+	}
+	std::unique_lock lock(m_heap_mutex);
+	if (m_heap_views.size() >= 65536) m_heap_views.clear();
+	auto& use      = m_heap_views[key];
+	use.request    = request;
+	use.slots      = view.slots;
+	use.slot_count = view.slot_count;
+	use.kinds.assign(view.kinds.begin(), view.kinds.end());
+}
+
+bool Lookahead::PredictHeap(const IR::ImageHeapRequest& request, HeapUse& use) const {
+	std::shared_lock lock(m_heap_mutex);
+	const auto found = m_heap_views.find(MakeHeapKey(request));
+	if (found == m_heap_views.end()) return false;
+	use = found->second;
+	return true;
 }
 
 void Lookahead::SetActive(bool active) {
@@ -109,6 +216,11 @@ void Lookahead::SetActive(bool active) {
 		std::scoped_lock lock(m_queue_mutex);
 		dropped += m_queue.size();
 		m_queue.clear();
+		std::erase_if(m_pending, [](auto& entry) {
+			entry.second.queued = 0;
+			entry.second.cancel = 0;
+			return entry.second.running == 0;
+		});
 	}
 	{
 		std::scoped_lock lock(m_table_mutex);
@@ -117,6 +229,7 @@ void Lookahead::SetActive(bool active) {
 		m_order.clear();
 		m_resolved_count = 0;
 	}
+	m_table_space.notify_all();
 	m_dropped += dropped;
 	Add(Counter::LaDropped, dropped);
 }
@@ -150,9 +263,11 @@ void Lookahead::Enqueue(LookaheadJob&& job) {
 	{
 		// Full: the newest job goes (the oldest are the ones the command thread needs next).
 		std::scoped_lock lock(m_queue_mutex);
+		m_program_jobs[job.program] = job.sequence;
 		if (m_queue.size() >= MaxQueued) {
 			dropped++;
 		} else {
+			m_pending[job.fingerprint].queued++;
 			m_queue.push_back(std::move(job));
 		}
 	}
@@ -165,12 +280,48 @@ void Lookahead::Enqueue(LookaheadJob&& job) {
 	m_queue_ready.notify_one();
 }
 
-Lookahead::Result Lookahead::Resolve(const LookaheadJob& job, Resolution& out) {
-	auto& slot = m_scratch[job.plan];
+bool Lookahead::PopJob(LookaheadJob& job) {
+	while (!m_queue.empty()) {
+		job = std::move(m_queue.front());
+		m_queue.pop_front();
+		const auto found = m_pending.find(job.fingerprint);
+		if (found == m_pending.end()) continue; // Dropped by SetActive meanwhile.
+		auto& pending = found->second;
+		if (pending.queued > 0) pending.queued--;
+		if (pending.cancel > 0) {
+			// The command thread passed a job of these inputs: the oldest one is it.
+			pending.cancel--;
+			if (pending.queued == 0 && pending.running == 0) m_pending.erase(found);
+			Add(Counter::LaCancelled);
+			continue;
+		}
+		pending.running++;
+		return true;
+	}
+	return false;
+}
+
+void Lookahead::FinishJob(uint64_t fingerprint) {
+	{
+		std::scoped_lock lock(m_queue_mutex);
+		const auto found = m_pending.find(fingerprint);
+		if (found != m_pending.end()) {
+			auto& pending = found->second;
+			if (pending.running > 0) pending.running--;
+			if (pending.queued == 0 && pending.running == 0 && pending.cancel == 0) {
+				m_pending.erase(found);
+			}
+		}
+	}
+	m_job_done.notify_all();
+}
+
+Lookahead::Result Lookahead::Resolve(Helper& helper, const LookaheadJob& job, Resolution& out) {
+	auto& slot = helper.scratch[job.plan];
 	if (slot == nullptr) {
-		if (m_scratch.size() > 4096) {
-			m_scratch.clear();
-			return Resolve(job, out);
+		if (helper.scratch.size() > 4096) {
+			helper.scratch.clear();
+			return Resolve(helper, job, out);
 		}
 		slot = std::make_unique<IR::WalkScratch>();
 	}
@@ -179,9 +330,20 @@ Lookahead::Result Lookahead::Resolve(const LookaheadJob& job, Resolution& out) {
 	scratch.loads.clear();
 	out.job = job;
 	out.log.Clear();
-	LoggedReader       reader {.hooks = m_hooks, .log = &out.log};
-	DecliningImageHeap heap;
-	DecliningHeapRows  rows;
+	out.heap.clear();
+	out.rows.clear();
+	out.rejects.clear();
+	LoggedReader        reader {.hooks = m_hooks, .log = &out.log};
+	PredictingImageHeap heap;
+	heap.owner   = this;
+	heap.predict = [](const void* self, const IR::ImageHeapRequest& request, HeapUse& use) {
+		return static_cast<const Lookahead*>(self)->PredictHeap(request, use);
+	};
+	heap.out = &out;
+	PeekingHeapRows rows;
+	rows.peek    = m_peek_rows.load(std::memory_order_acquire);
+	rows.context = m_peek_context.load(std::memory_order_relaxed);
+	rows.out     = &out;
 	const IR::SrtRuntime runtime {
 	    .user_data                  = job.UserData(),
 	    .shader_base                = job.shader_base,
@@ -189,15 +351,15 @@ Lookahead::Result Lookahead::Resolve(const LookaheadJob& job, Resolution& out) {
 	    .read_specialization_memory = &LoggedReader::Read,
 	    .workgroup_counts           = job.WorkgroupCounts(),
 	    .indirect_args_address      = job.indirect_args_address,
-	    .image_heap                 = &heap,
-	    .heap_rows                  = &rows,
+	    .image_heap = m_image_heap_present.load(std::memory_order_acquire) ? &heap : nullptr,
+	    .heap_rows  = rows.peek != nullptr ? &rows : nullptr,
 	};
 	bool ok = false;
 	{
 		IR::ScopedWalkScratch scoped(scratch);
 		ok = IR::MaterializeResources(*job.plan, runtime, out.resources, out.specialization);
 	}
-	if (heap.asked || rows.asked) return Result::Heap;
+	if (heap.unknown || rows.unknown) return Result::Heap;
 	if (!ok || reader.failed) return Result::Failed;
 	out.log.AddLoads(scratch.loads);
 	return out.log.Finish() ? Result::Ok : Result::Failed;
@@ -242,7 +404,12 @@ void Lookahead::Store(std::unique_ptr<Resolution> resolution, const std::stop_to
 			dropped += PurgePassed();
 		}
 		if (resolution != nullptr) {
-			m_table[fingerprint].push_back(std::move(resolution));
+			// Oldest first: helpers finish out of order.
+			auto&      list = m_table[fingerprint];
+			const auto at   = std::ranges::find_if(list, [&](const auto& entry) {
+                return entry->job.sequence > sequence;
+            });
+			list.insert(at, std::move(resolution));
 			m_order.emplace_back(fingerprint, sequence);
 			m_resolved_count++;
 		}
@@ -253,34 +420,39 @@ void Lookahead::Store(std::unique_ptr<Resolution> resolution, const std::stop_to
 	}
 }
 
-void Lookahead::ResolveOne(LookaheadJob&& job, const std::stop_token* stop) {
+void Lookahead::ResolveOne(Helper& helper, LookaheadJob&& job, const std::stop_token* stop) {
+	const auto fingerprint = job.fingerprint;
 	if (job.sequence + MaxLag < m_used_sequence.load(std::memory_order_relaxed) ||
-	    m_skipped.contains(job.program)) {
+	    helper.skipped.contains(job.program)) {
 		m_dropped++;
 		Add(Counter::LaDropped);
+		FinishJob(fingerprint);
 		return;
 	}
 	auto resolution = std::make_unique<Resolution>();
 	const auto start = std::chrono::steady_clock::now();
-	const auto result = Resolve(job, *resolution);
+	const auto result = Resolve(helper, job, *resolution);
 	Add(Counter::LaResolveUs,
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
 	                              std::chrono::steady_clock::now() - start)
 	                              .count()));
-	auto& state = m_programs[job.program];
+	auto& state = helper.programs[job.program];
 	if (result != Result::Ok) {
 		(result == Result::Heap ? m_heap : m_failed)++;
 		Add(result == Result::Heap ? Counter::LaResolveHeap : Counter::LaResolveFails);
-		if (++state.failures >= MaxFailuresWithoutSuccess && state.successes == 0) {
-			m_skipped.insert(job.program);
+		// A heap view the command thread has not acquired yet is no reason to give up.
+		if (result == Result::Failed && ++state.failures >= MaxFailuresWithoutSuccess &&
+		    state.successes == 0) {
+			helper.skipped.insert(job.program);
 		}
+		FinishJob(fingerprint);
 		return;
 	}
 	state.successes++;
 	m_resolved++;
 	Add(Counter::LaResolved);
-	if (!Active()) return;
-	Store(std::move(resolution), stop);
+	if (Active()) Store(std::move(resolution), stop);
+	FinishJob(fingerprint);
 }
 
 void Lookahead::ResolvePending() {
@@ -290,39 +462,38 @@ void Lookahead::ResolvePending() {
 		LookaheadJob job;
 		{
 			std::scoped_lock lock(m_queue_mutex);
-			if (m_queue.empty()) break;
-			job = std::move(m_queue.front());
-			m_queue.pop_front();
+			if (!PopJob(job)) break;
 		}
-		ResolveOne(std::move(job), nullptr);
+		ResolveOne(m_inline_helper, std::move(job), nullptr);
 	}
 	IR::SetSrtSpeculativeThread(speculative);
 }
 
-void Lookahead::Run(const std::stop_token& stop) {
+void Lookahead::Run(const std::stop_token& stop, uint32_t index) {
 #if defined(__linux__)
-	pthread_setname_np(pthread_self(), "kyty_lookahead");
+	char name[16];
+	std::snprintf(name, sizeof(name), "kyty_la%u", index);
+	pthread_setname_np(pthread_self(), name);
 #endif
 	IR::SetSrtSpeculativeThread(true);
+	auto& helper = *m_helpers[index];
 	for (;;) {
 		LookaheadJob job;
 		{
 			std::unique_lock lock(m_queue_mutex);
-			m_queue_ready.wait(lock, [&] { return stop.stop_requested() || !m_queue.empty(); });
-			if (stop.stop_requested()) return;
-			job = std::move(m_queue.front());
-			m_queue.pop_front();
+			for (;;) {
+				if (stop.stop_requested()) return;
+				if (PopJob(job)) break;
+				m_queue_ready.wait(lock);
+			}
 		}
-		ResolveOne(std::move(job), &stop);
+		ResolveOne(helper, std::move(job), &stop);
 	}
 }
 
-std::unique_ptr<Lookahead::Resolution> Lookahead::Take(const void* program,
-                                                       const IR::SrtRuntime& runtime,
-                                                       Outcome& outcome) {
-	outcome = Outcome::MissNone;
-	const auto fingerprint = Fingerprint(program, runtime.shader_base, runtime.indirect_args_address,
-	                                     runtime.workgroup_counts, runtime.user_data);
+std::unique_ptr<Lookahead::Resolution> Lookahead::FindResolution(uint64_t fingerprint,
+                                                                 const void* program,
+                                                                 const IR::SrtRuntime& runtime) {
 	std::unique_ptr<Resolution> resolution;
 	{
 		std::scoped_lock lock(m_table_mutex);
@@ -338,11 +509,40 @@ std::unique_ptr<Lookahead::Resolution> Lookahead::Take(const void* program,
 		m_resolved_count--;
 	}
 	m_table_space.notify_one();
-	auto used = m_used_sequence.load(std::memory_order_relaxed);
-	while (used < resolution->job.sequence &&
-	       !m_used_sequence.compare_exchange_weak(used, resolution->job.sequence,
-	                                              std::memory_order_relaxed)) {
+	return resolution;
+}
+
+bool Lookahead::ReplayHeap(const Resolution& resolution, const IR::SrtRuntime& runtime) {
+	for (const auto& use: resolution.heap) {
+		IR::ImageHeapView view;
+		if (runtime.image_heap == nullptr || !runtime.image_heap->Acquire(use.request, view)) {
+			return false;
+		}
+		if (view.slots != use.slots || view.slot_count != use.slot_count ||
+		    !std::ranges::equal(view.kinds, use.kinds)) {
+			NoteHeapView(use.request, view);
+			return false;
+		}
 	}
+	for (const auto& use: resolution.rows) {
+		IR::HeapRowView view;
+		if (runtime.heap_rows == nullptr) return false;
+		runtime.heap_rows->Acquire(use.shader, use.source, use.count, view);
+		if (view.first != use.first || view.rows != use.rows) return false;
+	}
+	for (const auto& reject: resolution.rejects) {
+		runtime.heap_rows->Reject(reject.shader, reject.source, reject.row, reject.value,
+		                          reject.reason);
+	}
+	return true;
+}
+
+std::unique_ptr<Lookahead::Resolution> Lookahead::Take(const void* program,
+                                                       const IR::SrtRuntime& runtime,
+                                                       Outcome& outcome) {
+	outcome = Outcome::MissNone;
+	const auto fingerprint = Fingerprint(program, runtime.shader_base, runtime.indirect_args_address,
+	                                     runtime.workgroup_counts, runtime.user_data);
 	struct Memory final: GuestReadLog::Memory {
 		const Hooks& hooks;
 		explicit Memory(const Hooks& h): hooks(h) {}
@@ -356,16 +556,72 @@ std::unique_ptr<Lookahead::Resolution> Lookahead::Take(const void* program,
 			return hooks.gpu_owned != nullptr && hooks.gpu_owned(address, size);
 		}
 	} memory(m_hooks);
-	uint64_t bytes = 0;
-	const auto check = resolution->log.StillValid(memory, bytes);
-	Add(Counter::LaRevalidateBytes, bytes);
-	switch (check) {
-		case GuestReadLog::Check::Valid: outcome = Outcome::Hit; return resolution;
-		case GuestReadLog::Check::Changed: outcome = Outcome::MissChanged; break;
-		case GuestReadLog::Check::GpuOwned: outcome = Outcome::MissGpu; break;
-		case GuestReadLog::Check::Unreadable: outcome = Outcome::MissUnread; break;
+	bool waited = false;
+	for (;;) {
+		// Oldest first; a resolution that no longer holds makes way for a newer one of the same
+		// inputs (it read the memory later).
+		while (auto resolution = FindResolution(fingerprint, program, runtime)) {
+			uint64_t   bytes = 0;
+			const auto check = resolution->log.StillValid(memory, bytes);
+			Add(Counter::LaRevalidateBytes, bytes);
+			switch (check) {
+				case GuestReadLog::Check::Valid:
+					if (!ReplayHeap(*resolution, runtime)) {
+						outcome = Outcome::MissHeap;
+						continue;
+					}
+					{
+						auto used = m_used_sequence.load(std::memory_order_relaxed);
+						while (used < resolution->job.sequence &&
+						       !m_used_sequence.compare_exchange_weak(used, resolution->job.sequence,
+						                                              std::memory_order_relaxed)) {
+						}
+					}
+					if (!resolution->heap.empty() || !resolution->rows.empty()) {
+						Add(Counter::LaHeapUses);
+					}
+					outcome = Outcome::Hit;
+					return resolution;
+				case GuestReadLog::Check::Changed: outcome = Outcome::MissChanged; break;
+				case GuestReadLog::Check::GpuOwned: outcome = Outcome::MissGpu; break;
+				case GuestReadLog::Check::Unreadable: outcome = Outcome::MissUnread; break;
+			}
+		}
+		if (outcome != Outcome::MissNone) return nullptr;
+		// None stored: a helper may be on it right now, or it is still queued.
+		std::unique_lock lock(m_queue_mutex);
+		const auto found = m_pending.find(fingerprint);
+		if (found == m_pending.end()) {
+			const auto job = m_program_jobs.find(program);
+			if (job != m_program_jobs.end() &&
+			    job->second + RecentJobs > m_sequence.load(std::memory_order_relaxed)) {
+				outcome = Outcome::MissInputs;
+			}
+			return nullptr;
+		}
+		auto& pending = found->second;
+		if (pending.running > 0 && !waited && WaitMicros() != 0) {
+			waited           = true;
+			const auto start = std::chrono::steady_clock::now();
+			m_job_done.wait_for(lock, std::chrono::microseconds(WaitMicros()), [&] {
+				const auto now = m_pending.find(fingerprint);
+				return now == m_pending.end() || now->second.running == 0;
+			});
+			Add(Counter::LaWaits);
+			Add(Counter::LaWaitUs,
+			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+			                              std::chrono::steady_clock::now() - start)
+			                              .count()));
+			continue;
+		}
+		// Queued, not started: the helpers skip the oldest job of these inputs (this one).
+		const auto again = m_pending.find(fingerprint);
+		if (again != m_pending.end() && again->second.queued > again->second.cancel) {
+			again->second.cancel++;
+		}
+		outcome = Outcome::MissPending;
+		return nullptr;
 	}
-	return nullptr;
 }
 
 bool Lookahead::SameResult(const IR::ResourceSnapshot&       a_resources,

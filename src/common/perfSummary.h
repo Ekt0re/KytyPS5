@@ -202,6 +202,14 @@ enum class Counter {
 	AliasKeeps,         // Such pairs kept side by side, synchronised through guest memory instead.
 	AliasPublishes,     // GPU-written images downloaded to guest memory by either path.
 	AliasStaleReads,    // KYTY_IMG_ALIAS_KEEP_VERIFY: uses of an image whose alias holds newer GPU writes.
+	LaMissHeap,     // Lookahead lookups whose resolution assumed image-heap views or heap rows that differ now.
+	LaMissPending,  // ... with no resolution yet but a job of the same inputs still queued (cancelled).
+	LaMissInputs,   // ... with no resolution while the program had recent jobs of other inputs.
+	LaWaits,        // ... that waited for a helper resolving the same inputs.
+	LaWaitUs,       // Microseconds the command thread waited for helpers.
+	LaCancelled,    // Queued jobs the helpers skipped because the command thread had passed them.
+	LaUnpublished,  // Lookups of programs not walked ahead (call sources excluded).
+	LaHeapUses,     // Resolutions used that replayed image-heap or heap-row acquisitions.
 	Count
 };
 

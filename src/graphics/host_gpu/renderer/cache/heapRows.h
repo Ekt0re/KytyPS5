@@ -43,6 +43,18 @@ public:
 		return root.first != UINT32_MAX;
 	}
 
+	// Acquire for a root that exists already, without registering one (any thread; KYTY_LOOKAHEAD
+	// walks ahead). False when the root was never acquired.
+	bool Peek(uint64_t shader, uint32_t source, uint64_t count,
+	          ShaderRecompiler::IR::HeapRowView& view) {
+		std::lock_guard lock(m_mutex);
+		const auto found = m_roots.find({shader, source, count});
+		if (found == m_roots.end()) return false;
+		view.first = found->second.first;
+		view.rows.assign(found->second.rows.begin(), found->second.rows.end());
+		return true;
+	}
+
 	void Reject(uint64_t shader, uint32_t source, uint32_t row,
 	            const ShaderRecompiler::IR::DescriptorValue& value, std::string_view reason) override {
 		std::lock_guard lock(m_mutex);
