@@ -69,6 +69,7 @@ constexpr std::array<const char*, N> g_names = {
     "heap_rebind_us", "heap_dcc_fast_kept", "heap_dcc_fast_slow", "heap_dcc_fast_mismatch",
     "heap_probes_skipped", "heap_probes_updated", "heap_probe_ns",
     "alias_evicts", "alias_keeps", "alias_publishes", "alias_stale_reads",
+    "mesh_ind_gpu", "mesh_ind_gpu_records",
 };
 
 struct Sample {

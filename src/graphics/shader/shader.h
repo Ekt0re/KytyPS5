@@ -93,6 +93,10 @@ struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
 	bool     fast_launch           = false;
 	bool     input_primitive_id    = false;
 	bool     output_primitive_id   = false;
+	// With indirect_draw: the draw parameters come from a block a compute pass wrote, at the device
+	// address in push dwords 0..1, instead of a task shader's payload (AMD, KYTY_MESH_INDIRECT_GPU).
+	// Fills the padding byte after the flags above, so the struct keeps its size.
+	bool     indirect_buffer       = false;
 
 	[[nodiscard]] constexpr uint32_t InputPrimitiveSize() const {
 		switch (static_cast<Prospero::PrimitiveType>(input_primitive)) {

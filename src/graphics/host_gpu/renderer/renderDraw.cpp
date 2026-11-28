@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 
 #include "common/assert.h"
@@ -31,6 +32,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
+#include "gpu_blit_shaders/gpu_mesh_indirect_prepass_spv.h"
 #include "kernel/eventQueue.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
@@ -697,6 +699,94 @@ struct MeshTaskParams {
 	uint32_t          max_total      = 0;
 };
 
+// KYTY_MESH_INDIRECT_GPU (AMD, where the task shader is not usable): a compute pass
+// (gpu_mesh_indirect_prepass.comp) turns the records of an indirect mesh draw into one slot each in
+// a device-local ring: the record's mesh launch, read by vkCmdDrawMeshTasksIndirectEXT, and its draw
+// parameters, read by the mesh shader at the address in push dwords 0..1. The CPU never reads the
+// records. Slots are reused after a lap of the ring (as DispatchArgsGuard's), which the GPU is never
+// that far behind.
+class MeshIndirectPrepass {
+public:
+	static constexpr uint32_t Slots     = 1u << 16u;
+	static constexpr uint64_t SlotBytes = 48; // 12 dwords, see the shader.
+	static constexpr uint64_t ParameterOffset = 16;
+
+	struct Result {
+		vk::Buffer        buffer;
+		uint64_t          offset;
+		vk::DeviceAddress address;
+	};
+
+	MeshIndirectPrepass(GraphicContext& graphics, CommandScheduler& scheduler)
+	    : m_ring(graphics, scheduler, MemoryUsage::DeviceLocal, 0,
+	             AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, Slots * SlotBytes) {
+		const vk::PushConstantRange range {vk::ShaderStageFlagBits::eCompute, 0,
+		                                   sizeof(PushConstants)};
+		vk::PipelineLayoutCreateInfo layout_info {};
+		layout_info.pushConstantRangeCount = 1;
+		layout_info.pPushConstantRanges    = &range;
+		RequireVulkanSuccess(graphics.device.createPipelineLayout(&layout_info, nullptr, &m_layout),
+		                     "create mesh indirect prepass layout");
+		m_pipeline = CreateComputePipeline(graphics.device, GPU_MESH_INDIRECT_PREPASS_SPV, m_layout,
+		                                   "create mesh indirect prepass pipeline");
+		SetVulkanObjectNameF(graphics.device, m_pipeline, "Kyty.MeshIndirectPrepass");
+		m_address = m_ring.BufferDeviceAddress();
+	}
+
+	// Outside rendering: converts `count` records described by the MeshTaskParams at `params`.
+	Result Record(vk::CommandBuffer command, vk::DeviceAddress params, uint32_t count) {
+		EXIT_NOT_IMPLEMENTED(count == 0 || count > Slots / 4u);
+		if (m_next + count > Slots) {
+			m_next = 0;
+		}
+		const uint64_t offset = m_next * SlotBytes;
+		m_next += count;
+		const PushConstants constants {.params = params, .slots = m_address + offset, .count = count};
+		// Records written by guest compute passes or copies; the producers' own barriers cover
+		// later graphics stages, this covers the pass.
+		const vk::MemoryBarrier before {
+		    .srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+		    .dstAccessMask = vk::AccessFlagBits::eShaderRead};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader |
+		                            vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0,
+		                        nullptr, 0, nullptr);
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
+		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(constants),
+		                      &constants);
+		command.dispatch((count + 63u) / 64u, 1, 1);
+		const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+		                               .dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead |
+		                                                vk::AccessFlagBits::eShaderRead};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eDrawIndirect |
+		                            vk::PipelineStageFlagBits::eMeshShaderEXT,
+		                        {}, 1, &after, 0, nullptr, 0, nullptr);
+		return {m_ring.Handle(), offset, m_address + offset};
+	}
+
+private:
+	struct PushConstants {
+		vk::DeviceAddress params;
+		vk::DeviceAddress slots;
+		uint32_t          count;
+		uint32_t          pad;
+	};
+
+	Buffer             m_ring;
+	vk::PipelineLayout m_layout   = nullptr;
+	vk::Pipeline       m_pipeline = nullptr;
+	vk::DeviceAddress  m_address  = 0;
+	uint32_t           m_next     = 0;
+};
+
+// One per process (one device); never destroyed, as it would outlive the device at exit.
+static MeshIndirectPrepass& GetMeshIndirectPrepass(RenderContext& context) {
+	static auto* prepass =
+	    new MeshIndirectPrepass(context.GetGraphics(), context.GetCommandScheduler());
+	return *prepass;
+}
+
 struct PreparedIndexBuffer {
 	vk::Buffer     buffer = nullptr;
 	vk::DeviceSize offset = 0;
@@ -1184,6 +1274,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const bool  mesh_active   = state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh;
 	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
 	const auto& mesh          = state.vertex_info[0].mesh;
+	// Indirect mesh draws without a task shader (KYTY_MESH_INDIRECT_GPU).
+	const bool  mesh_prepass  = mesh_active && !mesh_task && emit.indirect.address != 0 &&
+	                          state.vertex_info[0].indirect_draw && mesh.indirect_buffer;
+	EXIT_NOT_IMPLEMENTED(mesh_prepass && emit.indirect.count_address != 0);
 	const auto& limits        = m_context.GetGraphics().mesh_shader_properties;
 	uint32_t    mesh_groups   = 0;
 	if (mesh_active) {
@@ -1202,6 +1296,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (mesh_task) {
 		EXIT_NOT_IMPLEMENTED(emit.indirect.count > std::min(limits.maxTaskWorkGroupCount[0],
 		                                                    limits.maxTaskWorkGroupTotalCount));
+	} else if (mesh_prepass) {
+		if (emit.indirect.count == 0) {
+			return;
+		}
 	} else if (mesh_active) {
 		const auto primitives = mesh.InputPrimitiveCount(draw.index_count);
 		if (primitives == 0 || draw.instance_count == 0) {
@@ -1343,7 +1441,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
 	vk::DeviceAddress task_params = 0;
-	if (mesh_task) {
+	if (mesh_task || mesh_prepass) {
 		const MeshTaskParams params {
 		    .records        = args_buffer.first->BufferDeviceAddress() + args_buffer.second,
 		    .index_address  = mesh_indices,
@@ -1364,6 +1462,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
 	auto vk_buffer = buffer.Handle();
+	MeshIndirectPrepass::Result mesh_slots {};
+	if (mesh_prepass) {
+		buffer.EndRendering();
+		mesh_slots = GetMeshIndirectPrepass(m_context).Record(vk_buffer, task_params,
+		                                                      emit.indirect.count);
+		Common::PerfSummary::Add(Common::PerfSummary::Counter::MeshIndGpuDraws);
+		Common::PerfSummary::Add(Common::PerfSummary::Counter::MeshIndGpuRecords,
+		                         emit.indirect.count);
+	}
 	if (!mesh_active) {
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
 	}
@@ -1377,6 +1484,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		if (mesh_task) {
 			draw_data[0] = static_cast<uint32_t>(task_params);
 			draw_data[1] = static_cast<uint32_t>(task_params >> 32u);
+		} else if (mesh_prepass) {
+			// The draw of each record pushes its own slot (below).
+			const auto parameters = mesh_slots.address + MeshIndirectPrepass::ParameterOffset;
+			draw_data[0]          = static_cast<uint32_t>(parameters);
+			draw_data[1]          = static_cast<uint32_t>(parameters >> 32u);
 		} else {
 			draw_data = {draw.index_count,
 			             static_cast<uint32_t>(emit.vertex_offset),
@@ -1473,6 +1585,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	auto* const    graphics = &m_context.GetGraphics();
 	const auto record = [=, &occlusion_queries, primitive = ucfg.GetPrimType(),
+	                     push_layout = pipeline.pipeline_layout, push_stages = pipeline.push_stages,
 	                     args   = args_buffer.first != nullptr ? args_buffer.first->Handle()
 	                                                           : vk::Buffer {},
 	                     offset = args_buffer.second,
@@ -1484,6 +1597,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		const auto crumb = GpuBreadcrumbs::Begin(*graphics, command, 'D', vs_hash, ps_hash);
 		if (mesh_task) {
 			command.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+		} else if (mesh_prepass) {
+			for (uint32_t i = 0; i < emit.indirect.count; i++) {
+				const uint64_t offset = mesh_slots.offset + i * MeshIndirectPrepass::SlotBytes;
+				const vk::DeviceAddress parameters = mesh_slots.address +
+				                                     i * MeshIndirectPrepass::SlotBytes +
+				                                     MeshIndirectPrepass::ParameterOffset;
+				command.pushConstants(push_layout, push_stages, 0, sizeof(parameters), &parameters);
+				command.drawMeshTasksIndirectEXT(mesh_slots.buffer, offset, 1,
+				                                 MeshIndirectPrepass::SlotBytes);
+			}
 		} else if (mesh_active) {
 			command.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
 		} else if (!args) {

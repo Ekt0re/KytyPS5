@@ -1402,7 +1402,7 @@ bool PipelineCache::TranslateRecipe(RecipeJob& job, ReplayedModule& replayed) {
 		    job.pixel.parameter_mode == ShaderPixelParameterMode::Rectangle) {
 			replayed.module.rect_parameters = RectListParameters(job.pixel, replayed.module.info);
 		} else if (job.key.stage == ShaderType::Mesh) {
-			replayed.module.mesh_task = job.vertex.indirect_draw;
+			replayed.module.mesh_task = job.vertex.indirect_draw && !job.vertex.mesh.indirect_buffer;
 		}
 		replayed.spirv = std::move(result.spirv);
 		usable         = true;

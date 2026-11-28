@@ -202,6 +202,9 @@ enum class Counter {
 	AliasKeeps,         // Such pairs kept side by side, synchronised through guest memory instead.
 	AliasPublishes,     // GPU-written images downloaded to guest memory by either path.
 	AliasStaleReads,    // KYTY_IMG_ALIAS_KEEP_VERIFY: uses of an image whose alias holds newer GPU writes.
+	// KYTY_MESH_INDIRECT_GPU / toggle mesh_indirect_gpu: indirect mesh draws on AMD (no task shader).
+	MeshIndGpuDraws,   // Packets whose records a compute pass turned into mesh launches (no readback).
+	MeshIndGpuRecords, // ... records in them.
 	Count
 };
 

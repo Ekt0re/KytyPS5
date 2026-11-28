@@ -168,6 +168,15 @@ bool LoadProgram(const std::filesystem::path& path, ProgramInput& program) {
 		           program.stage == ShaderType::TessellationEvaluation ||
 		           program.stage == ShaderType::Mesh) {
 			if (!input(program.vertex.get(), sizeof(*program.vertex))) return false;
+			// SHADER_CHECK_MESH_INDIRECT=1: a mesh capsule as an indirect draw reading a task
+			// payload; =2: reading a parameter block by device address (KYTY_MESH_INDIRECT_GPU).
+			if (const char* indirect = std::getenv("SHADER_CHECK_MESH_INDIRECT");
+			    indirect != nullptr && program.stage == ShaderType::Mesh) {
+				program.vertex->indirect_draw        = indirect[0] == '1' || indirect[0] == '2';
+				program.vertex->mesh.indirect_buffer = indirect[0] == '2';
+				// The packet patches the first two GS user SGPRs (base vertex, first instance).
+				program.vertex->indirect_offsets = {.vertex = 0, .instance = 1};
+			}
 		} else {
 			return false;
 		}
