@@ -148,6 +148,12 @@ public:
 	                            std::span<const uint32_t> workgroup_counts,
 	                            std::span<const uint32_t> user_data);
 
+	// Before the scan of a submission (any thread), and when the command thread starts executing
+	// it: helpers resolve jobs at most KYTY_LOOKAHEAD_WINDOW (default 6000) ahead of the first job
+	// of the submission being executed, so resolutions are fresh and the table holds what comes next.
+	void BeginSubmission(uint64_t serial);
+	void Executing(uint64_t serial);
+
 	// Any thread. Sets the job's sequence and fingerprint.
 	void Enqueue(LookaheadJob&& job);
 	// Command thread: the checked resolution for these inputs, or null (outcome says why). The
@@ -174,11 +180,13 @@ public:
 	// Bounds: jobs waiting, resolutions waiting, and how far behind the command thread's last
 	// hit a job may be before it is dropped unresolved.
 	static constexpr size_t   MaxQueued     = 65536;
-	static constexpr size_t   MaxResolved   = 16384;
+	static constexpr size_t   MaxResolved   = 32768;
 	static constexpr uint64_t MaxLag        = 32768;
 	// Jobs and resolutions this many sequences older than the newest job are dropped (a few
 	// frames: the command thread has passed them, or their inputs never came).
 	static constexpr uint64_t MaxAge        = 65536;
+	// Jobs this many sequences before the executing submission's first job are passed.
+	static constexpr uint64_t PassedMargin  = 8192;
 	// A program with a job this many sequences ago counts as seen (MissInputs).
 	static constexpr uint64_t RecentJobs    = 8192;
 
@@ -225,7 +233,7 @@ private:
 	void   Store(std::unique_ptr<Resolution> resolution, const std::stop_token* stop);
 	void   ResolveOne(Helper& helper, LookaheadJob&& job, const std::stop_token* stop);
 	// Takes the next job a helper should resolve (m_queue_mutex held); false when none is left.
-	bool   PopJob(LookaheadJob& job);
+	bool   PopJob(LookaheadJob& job, bool windowed = false);
 	void   FinishJob(uint64_t fingerprint);
 	bool   PredictHeap(const ShaderRecompiler::IR::ImageHeapRequest& request, HeapUse& use) const;
 	bool   ReplayHeap(const Resolution& resolution, const ShaderRecompiler::IR::SrtRuntime& runtime);
@@ -242,6 +250,8 @@ private:
 	std::atomic<PeekRows> m_peek_rows {nullptr};
 	std::atomic<void*>    m_peek_context {nullptr};
 	std::atomic<bool>     m_image_heap_present {false};
+	std::atomic<uint64_t> m_position {0}; // First job sequence of the submission executing.
+	std::deque<std::pair<uint64_t, uint64_t>> m_submissions; // (serial, first sequence); queue mutex.
 
 	mutable std::mutex                       m_queue_mutex;
 	std::condition_variable                  m_queue_ready;

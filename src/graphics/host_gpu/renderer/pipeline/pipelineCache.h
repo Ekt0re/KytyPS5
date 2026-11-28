@@ -445,6 +445,14 @@ public:
 	// are DISPATCH_DIRECT's dimensions, or null for an indirect dispatch at `indirect_args`.
 	void LookaheadCompute(const HW::CsStageRegisters& regs, uint32_t dispatch_initiator,
 	                      bool async_compute, const uint32_t* groups, uint64_t indirect_args);
+	// KYTY_LOOKAHEAD: a submission's serial before its scan (guest thread), and when the command
+	// thread starts executing it: helpers stay a window of jobs ahead of execution.
+	void LookaheadBeginSubmission(uint64_t serial) {
+		if (m_lookahead != nullptr) m_lookahead->BeginSubmission(serial);
+	}
+	void LookaheadExecuting(uint64_t serial) {
+		if (m_lookahead != nullptr) m_lookahead->Executing(serial);
+	}
 	[[nodiscard]] bool LookaheadActive() const {
 		return m_lookahead != nullptr && m_lookahead->Active();
 	}
