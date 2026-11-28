@@ -210,6 +210,11 @@ enum class Counter {
 	LaCancelled,    // Queued jobs the helpers skipped because the command thread had passed them.
 	LaUnpublished,  // Lookups of programs not walked ahead (call sources excluded).
 	LaHeapUses,     // Resolutions used that replayed image-heap or heap-row acquisitions.
+	LaDiffBase,     // MissInputs whose program's newest job had another shader base,
+	LaDiffArgs,     // ... another indirect-arguments address,
+	LaDiffCounts,   // ... other workgroup counts,
+	LaDiffUserData, // ... other user data.
+	LaDiffNone,     // ... the same inputs (that job was used or dropped already).
 	Count
 };
 
