@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderLookupIndex.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderStoreLock.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderStoreRestamp.h"
+#include "graphics/shader/shaderCompiler.h"
 
 #include <filesystem>
 #include <span>
@@ -29,6 +30,24 @@ void Check(bool value, const char *message) {
     std::fprintf(stderr, "ShaderStoreTests: failed: %s\n", message);
     std::abort();
   }
+}
+
+// Two devices with different shared-memory limits pick a different emit path for the same LDS
+// size. The static key must name that choice, or a store made on one device serves the other.
+void TestComputeKeyNamesSharedMemoryStorage() {
+  Libs::Graphics::ShaderComputeInputInfo a {};
+  a.lds_size_dwords = 256;
+  a.wave_size = 64;
+  std::vector<uint32_t> key_a;
+  std::vector<uint32_t> key_b;
+  Libs::Graphics::BuildStageStaticKey(a, key_a);
+  auto b = a;
+  b.lds_storage = true;
+  Libs::Graphics::BuildStageStaticKey(b, key_b);
+  Check(key_a != key_b, "compute key separates shared-memory storage choices");
+  std::vector<uint32_t> key_a_again;
+  Libs::Graphics::BuildStageStaticKey(a, key_a_again);
+  Check(key_a == key_a_again, "compute key is stable for identical inputs");
 }
 
 // Each module its own program unless one is given.
@@ -227,6 +246,7 @@ void TestNegativeFailureRecordRoundTrip() {
 } // namespace
 
 int main() {
+  TestComputeKeyNamesSharedMemoryStorage();
   TestStoreLockSingleWriter();
   TestKeepsOnlyIdenticalModules();
   TestPipelinesFollowTheirStages();

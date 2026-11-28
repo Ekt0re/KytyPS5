@@ -570,13 +570,8 @@ add_executable(lru_cache_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(lru_cache_tests PRIVATE ${inc_headers})
 
-add_executable(shader_store_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/ShaderStoreTests.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderStoreRestamp.cpp"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderStoreLock.cpp"
-)
-target_link_libraries(shader_store_tests xxhash)
-target_include_directories(shader_store_tests PRIVATE ${inc_headers})
+# The key test calls the emulator's BuildStageStaticKey, so this target needs the emulator sources.
+add_kyty_full_emulator_test(shader_store_tests "${KYTY_TESTS_DIR}/ShaderStoreTests.cpp")
 
 add_executable(readback_batch_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ReadbackBatchTests.cpp"
