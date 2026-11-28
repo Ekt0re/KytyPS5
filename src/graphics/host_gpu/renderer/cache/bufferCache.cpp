@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/cache/chunkStats.h"
 #include "graphics/host_gpu/heldRange.h"
 
+#include "common/guestFaultPcs.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -927,7 +928,18 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	KYTY_PROFILER_BLOCK("BufferCache::ReadMemory(caller)");
 	const auto origin =
 	    GuestGpu::IsGpuThread() ? ReadbackOrigin::Current() : ReadbackOrigin::Origin::Guest;
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, origin] {
+	// KYTY_GUEST_FAULT_PCS=1 (common/guestFaultPcs.h): the guest side learns whether its fault
+	// needed a copy-back and in which buffer. The command is synchronous, so the pointer stays valid.
+	struct GuestRb {
+		bool     readback = false;
+		uint64_t buffer   = 0;
+		uint64_t size     = 0;
+	} guest_rb;
+	GuestRb* const guest_rb_out =
+	    origin == ReadbackOrigin::Origin::Guest && Common::GuestFaultPcs::Enabled() ? &guest_rb
+	                                                                                 : nullptr;
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, origin,
+	                                                guest_rb_out] {
 		KYTY_PROFILER_BLOCK("BufferCache::ReadMemory(gpu)");
 		const ReadbackOrigin::Scope scope(origin);
 		Common::PerfSummary::Add(CountersOf(origin).calls);
@@ -946,6 +958,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		auto&      buffer    = m_slot_buffers[buffer_id];
 		bool       migrate   = false;
 		const bool gpu_modified = IsRegionGpuModified(vaddr, size);
+		if (guest_rb_out != nullptr && gpu_modified) {
+			*guest_rb_out = {true, buffer.CpuAddress(), buffer.Size()};
+		}
 		// Diagnostic: a read fault that keeps repeating on one page without a download is a
 		// livelock (the page stays read-protected); logged at 256, 4096, 65536, ... repeats.
 		{
@@ -1016,6 +1031,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			MaybeMigrateToZeroCopy(buffer_id);
 		}
 	});
+	if (guest_rb.readback) {
+		Common::GuestFaultPcs::NoteReadback(guest_rb.buffer, guest_rb.size);
+	}
 }
 
 bool BufferCache::QueueProbe() {
