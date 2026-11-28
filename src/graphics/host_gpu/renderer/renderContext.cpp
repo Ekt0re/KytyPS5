@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/cache/chunkStats.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
 
 #include "common/alignment.h"
@@ -158,6 +159,10 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	                                       : Origin::Guest,
 	                                   true);
 	if (access == PageFaultAccess::Write) {
+		if (ChunkStats::Enabled()) {
+			ChunkStats::StartReporter();
+			ChunkStats::NoteWriteFault(fault_vaddr);
+		}
 		{
 			Common::DebugCounters::ScopedTimer buffer_timer(Counter::SyncFaultBufferNs);
 			m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);

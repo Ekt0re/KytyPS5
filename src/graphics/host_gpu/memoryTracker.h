@@ -32,6 +32,9 @@ public:
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	// Drops the write watch of the range's pages that hold no CPU- or GPU-modified data.
 	void               MarkCleanAsCpuModified(uint64_t vaddr, uint64_t size);
+	// Write-watches the range's CPU-dirty pages without uploading them (KYTY_CHUNK_SNAPSHOT's chunk
+	// fences: guest memory is the only copy of those pages).
+	void               WatchRange(uint64_t vaddr, uint64_t size);
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
@@ -107,8 +110,10 @@ public:
 				return;
 			}
 			manager->lock.lock();
+			// Held pages (heldRange.h) stay CPU-dirty, except for a range the GPU is about to write.
 			manager->ForEachModifiedRange<DirtySource::Cpu, true>(
-			    offset, bytes, range_func, !is_written && Common::FaultStats::StormEnabled());
+			    offset, bytes, range_func, !is_written && Common::FaultStats::StormEnabled(),
+			    !is_written);
 			if (!is_written) {
 				manager->lock.unlock();
 			}

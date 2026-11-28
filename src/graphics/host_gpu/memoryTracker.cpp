@@ -153,6 +153,14 @@ void MemoryTracker::MarkCleanAsCpuModified(uint64_t vaddr, uint64_t size) {
 	});
 }
 
+void MemoryTracker::WatchRange(uint64_t vaddr, uint64_t size) {
+	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		std::scoped_lock lock(manager->lock);
+		manager->ForEachModifiedRange<DirtySource::Cpu, true>(
+		    offset, bytes, [](uint64_t, uint64_t) noexcept {}, false, false);
+	});
+}
+
 void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		std::scoped_lock lock(manager->lock);
