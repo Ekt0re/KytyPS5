@@ -152,6 +152,7 @@ public:
 	// it: helpers resolve jobs at most KYTY_LOOKAHEAD_WINDOW (default 6000) ahead of the first job
 	// of the submission being executed, so resolutions are fresh and the table holds what comes next.
 	void BeginSubmission(uint64_t serial);
+	// Serial 0: a submission whose jobs another feeder paces (KYTY_PARSE_AHEAD=feed): no window.
 	void Executing(uint64_t serial);
 
 	// Any thread. Sets the job's sequence and fingerprint.

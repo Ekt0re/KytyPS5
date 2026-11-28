@@ -787,7 +787,8 @@ void GuestGpu::ThreadRun(void* data) {
 
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
-	if (submission.lookahead_serial != 0) {
+	if (submission.lookahead_serial != 0 || submission.ahead_feed) {
+		// 0: a parse-fed submission, whose jobs the feed paces (no submission window).
 		m_renderer.GetPipelineCache().LookaheadExecuting(submission.lookahead_serial);
 	}
 
