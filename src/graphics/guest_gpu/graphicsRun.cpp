@@ -142,6 +142,10 @@ void GuestGpu::Submit(std::span<const uint32_t> commands) {
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 0;
 	submission.commands = commands;
+	if (auto& cache = m_renderer.GetPipelineCache(); cache.LookaheadActive()) {
+		submission.lookahead_serial = m_lookahead_serials.fetch_add(1, std::memory_order_relaxed) + 1;
+		cache.LookaheadBeginSubmission(submission.lookahead_serial);
+	}
 	Enqueue(std::move(submission));
 	Prescan(0, commands);
 }
@@ -156,6 +160,10 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 1 + compute_queue;
 	submission.commands = commands;
+	if (auto& cache = m_renderer.GetPipelineCache(); cache.LookaheadActive()) {
+		submission.lookahead_serial = m_lookahead_serials.fetch_add(1, std::memory_order_relaxed) + 1;
+		cache.LookaheadBeginSubmission(submission.lookahead_serial);
+	}
 	Enqueue(std::move(submission));
 	Prescan(1 + compute_queue, commands);
 }
@@ -727,6 +735,9 @@ void GuestGpu::ThreadRun(void* data) {
 
 bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
+	if (submission.lookahead_serial != 0) {
+		m_renderer.GetPipelineCache().LookaheadExecuting(submission.lookahead_serial);
+	}
 
 	cp.BufferInit();
 	bool complete = true;

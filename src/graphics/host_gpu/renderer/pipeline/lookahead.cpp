@@ -129,6 +129,11 @@ Lookahead::Mode Lookahead::EnvMode() {
 	return Mode::Off;
 }
 
+uint32_t WindowJobs() {
+	static const uint32_t jobs = EnvNumber("KYTY_LOOKAHEAD_WINDOW", 6000u, 0u, 1u << 20u);
+	return jobs;
+}
+
 uint32_t Lookahead::EnvHelpers() {
 	return EnvNumber("KYTY_LOOKAHEAD_HELPERS", 4u, 1u, 16u);
 }
@@ -155,6 +160,26 @@ Lookahead::~Lookahead() {
 	for (auto& thread: m_threads) {
 		if (thread.joinable()) thread.join();
 	}
+}
+
+void Lookahead::BeginSubmission(uint64_t serial) {
+	std::scoped_lock lock(m_queue_mutex);
+	if (m_submissions.size() >= 4096) m_submissions.pop_front();
+	m_submissions.emplace_back(serial, m_sequence.load(std::memory_order_relaxed) + 1);
+}
+
+void Lookahead::Executing(uint64_t serial) {
+	{
+		std::scoped_lock lock(m_queue_mutex);
+		const auto found = std::ranges::lower_bound(
+		    m_submissions, serial, {}, [](const auto& entry) { return entry.first; });
+		if (found == m_submissions.end() || found->first != serial) return;
+		const auto first = found->second;
+		if (first <= m_position.load(std::memory_order_relaxed)) return;
+		m_position.store(first, std::memory_order_relaxed);
+		m_submissions.erase(m_submissions.begin(), found);
+	}
+	m_queue_ready.notify_all();
 }
 
 void Lookahead::SetRowPeek(PeekRows peek, void* context) {
@@ -279,8 +304,13 @@ void Lookahead::Enqueue(LookaheadJob&& job) {
 	m_queue_ready.notify_one();
 }
 
-bool Lookahead::PopJob(LookaheadJob& job) {
+bool Lookahead::PopJob(LookaheadJob& job, bool windowed) {
 	while (!m_queue.empty()) {
+		const auto position = m_position.load(std::memory_order_relaxed);
+		if (windowed && position != 0 && WindowJobs() != 0 &&
+		    m_queue.front().sequence > position + WindowJobs()) {
+			return false; // Too far ahead of execution: its bytes may still change.
+		}
 		job = std::move(m_queue.front());
 		m_queue.pop_front();
 		const auto found = m_pending.find(job.fingerprint);
@@ -407,6 +437,7 @@ void Lookahead::NoteInputDifference(const LookaheadJob& job, const IR::SrtRuntim
 
 bool Lookahead::Stale(uint64_t sequence) const {
 	return sequence + MaxLag < m_used_sequence.load(std::memory_order_relaxed) ||
+	       sequence + PassedMargin < m_position.load(std::memory_order_relaxed) ||
 	       sequence + MaxAge < m_sequence.load(std::memory_order_relaxed);
 }
 
@@ -518,8 +549,10 @@ void Lookahead::Run(const std::stop_token& stop, uint32_t index) {
 			std::unique_lock lock(m_queue_mutex);
 			for (;;) {
 				if (stop.stop_requested()) return;
-				if (PopJob(job)) break;
-				m_queue_ready.wait(lock);
+				if (PopJob(job, true)) break;
+				// Woken by new jobs and by execution moving on; the timeout covers a window
+				// opened by neither (a submission the scan did not register).
+				m_queue_ready.wait_for(lock, std::chrono::milliseconds(2));
 			}
 		}
 		ResolveOne(helper, std::move(job), &stop);
