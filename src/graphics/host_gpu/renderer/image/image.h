@@ -109,7 +109,12 @@ public:
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
-	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
+	// `site` (a source line, diagnostic only) names the write for KYTY_IMG_CHURN eviction logs.
+	void MarkGpuModified(uint32_t site = 0) noexcept {
+		m_gpu_modified = true;
+		gpu_write_seq  = write_seqs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		gpu_write_site = site;
+	}
 	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
@@ -175,6 +180,14 @@ public:
 	uint64_t         lru_tick           = 0;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
+	// Order of GPU writes and uploads from guest memory (KYTY_IMG_ALIAS_KEEP verify mode), and the
+	// source line of the last GPU write (KYTY_IMG_CHURN). Reset by ResetForReuse.
+	static inline std::atomic<uint64_t> write_seqs {0};
+	uint64_t gpu_write_seq  = 0;
+	uint64_t upload_seq     = 0;
+	uint32_t gpu_write_site = 0;
+	// The image kept a raw block alias at another address alive (KYTY_IMG_ALIAS_KEEP).
+	bool     alias_kept     = false;
 
 private:
 	friend struct ImageTestAccess;

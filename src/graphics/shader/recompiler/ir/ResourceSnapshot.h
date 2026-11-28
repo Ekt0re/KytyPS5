@@ -65,6 +65,13 @@ struct ResourceSnapshot {
 	std::vector<IndirectBufferTable> indirect_buffer_tables;
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	UniformFill                 uniform_fill;
+	// SRT GPU forwarding (host renderer, KYTY_SRT_GPU_FORWARD): flattened-SRT words the walk left
+	// to the GPU, as (word, guest address), and in verify mode the values read back for them.
+	std::vector<std::pair<uint32_t, uint64_t>> gpu_forward;
+	std::vector<uint32_t>                      gpu_forward_expected;
+	// Branch union: the walk reached both sides of a branch it could not decide; resources of the
+	// side the GPU does not take may be bound from words that are meaningless there.
+	bool                                       branch_union = false;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

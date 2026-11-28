@@ -801,6 +801,10 @@ void Image::ResetForReuse(const ImageInfo& image_info) {
 	m_maybe_cpu_dirty = false;
 	m_gpu_modified    = false;
 	m_buffer_modified = false;
+	gpu_write_seq     = 0;
+	upload_seq        = 0;
+	gpu_write_site    = 0;
+	alias_kept        = false;
 }
 
 void Image::ReleaseBacking() {

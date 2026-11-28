@@ -248,6 +248,8 @@ struct ChurnStats {
 		uint64_t                 created   = 0;
 		uint64_t                 destroyed = 0;
 		std::vector<std::string> shapes; // Up to 4 distinct.
+		// Eviction path, freed image state and the image it gave way to: count (up to 4 distinct).
+		std::vector<std::pair<std::string, uint64_t>> frees;
 	};
 	std::mutex                                 mutex;
 	std::unordered_map<uint64_t, Entry>        by_address;
@@ -275,6 +277,9 @@ struct ChurnStats {
 			text += fmt::format("\n[img-churn]   0x{:010x} created={} destroyed={}", top[i].first,
 			                    top[i].second->created, top[i].second->destroyed);
 			for (const auto& shape: top[i].second->shapes) text += " | " + shape;
+			for (const auto& [why, count]: top[i].second->frees) {
+				text += fmt::format("\n[img-churn]     freed {}x: {}", count, why);
+			}
 		}
 		Log::WriteToConsoleAndLog(text + "\n");
 		by_address.clear();
@@ -286,6 +291,30 @@ struct InsertSite {
 	explicit InsertSite(const char* site): previous(g_insert_site) { g_insert_site = site; }
 	~InsertSite() { g_insert_site = previous; }
 };
+// The path that frees an image and the image it gave way to, for the eviction lines of
+// KYTY_IMG_CHURN (DeleteImage records them with the freed image's state).
+thread_local const char* g_free_site = "other";
+thread_local const Image* g_free_partner = nullptr;
+struct FreeSite {
+	const char*  previous;
+	const Image* previous_partner;
+	FreeSite(const char* site, const Image* partner)
+	    : previous(g_free_site), previous_partner(g_free_partner) {
+		g_free_site    = site;
+		g_free_partner = partner;
+	}
+	~FreeSite() {
+		g_free_site    = previous;
+		g_free_partner = previous_partner;
+	}
+};
+std::string ChurnImageState(const Image& image) {
+	return fmt::format("0x{:x} {}x{} g{}b{}c{}m{} heap{} w{}", image.info.data.address,
+	                   image.info.extent.width, image.info.extent.height,
+	                   image.IsGpuModified() ? 1 : 0, image.IsBufferModified() ? 1 : 0,
+	                   image.IsDefinitelyCpuDirty() ? 1 : 0, image.IsMaybeCpuDirty() ? 1 : 0,
+	                   image.heap_refs.load(std::memory_order_relaxed), image.gpu_write_site);
+}
 } // namespace
 
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
@@ -357,6 +386,7 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 		}
 		released_size += image->AccountedSize();
 		released.push_back(id);
+		const FreeSite free_site("idle", nullptr);
 		FreeImage(id);
 	}
 	if (released.empty()) {
@@ -434,7 +464,16 @@ void TextureCache::DeleteImage(ImageId id) {
 	if (ChurnStats::Enabled()) {
 		auto&            stats = ChurnStats::Get();
 		std::scoped_lock lock {stats.mutex};
-		stats.by_address[m_slot_images[id].info.data.address].destroyed++;
+		auto& entry = stats.by_address[m_slot_images[id].info.data.address];
+		entry.destroyed++;
+		auto why = fmt::format("{} [{}]", g_free_site, ChurnImageState(m_slot_images[id]));
+		if (g_free_partner != nullptr) why += " for [" + ChurnImageState(*g_free_partner) + "]";
+		const auto found = std::ranges::find_if(entry.frees, [&](const auto& f) { return f.first == why; });
+		if (found != entry.frees.end()) {
+			found->second++;
+		} else if (entry.frees.size() < 4) {
+			entry.frees.emplace_back(std::move(why), 1);
+		}
 	}
 	DetachImage(id);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::ImagesDestroyed);
@@ -773,7 +812,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
 	}
 	if (source.IsGpuModified()) {
-		destination.MarkGpuModified();
+		destination.MarkGpuModified(__LINE__);
 	}
 	destination.ClearBufferModified();
 }
@@ -792,7 +831,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	}
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
-		destination.MarkGpuModified();
+		destination.MarkGpuModified(__LINE__);
 	}
 }
 
@@ -976,6 +1015,7 @@ void TextureCache::RetireImage(ImageId id) {
 	if (!m_park_images || !image.registered || image.depth_id || image.backing.image == nullptr ||
 	    image.backing.samples != 1 || image.info.pixel_format == vk::Format::eUndefined ||
 	    bytes == 0 || bytes > m_park_max_bytes || m_park_max_count == 0) {
+		const FreeSite free_site("retire", nullptr);
 		FreeImage(id);
 		return;
 	}
@@ -1096,6 +1136,7 @@ bool Publish(TextureCache& cache, Image& image) {
 	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
 	image.ClearGpuModified();
 	image.MarkBufferModified();
+	Common::PerfSummary::Add(Common::PerfSummary::Counter::AliasPublishes);
 	return true;
 }
 
@@ -1116,10 +1157,68 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 		}
 	}
 	cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
+	const FreeSite site("bc-alias", merged);
 	cache.FreeImage(cached_id);
 }
 
+// Resolve without the eviction: the GPU writes of both images go to guest memory in the same order
+// (the request first, so the cached image's bytes win where they overlap, as Resolve leaves them),
+// the request takes them back on its next use, and the cached image stays registered with its
+// identity, views and heap elements. Its own bytes are what it published, but Publish marks it
+// buffer-modified too, so it re-uploads them (one upload instead of a new image).
+void Sync(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
+	auto& cached = cache.m_slot_images[cached_id];
+	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
+	if (cached.SafeToDownload()) {
+		if (merged && merged->SafeToDownload() && !Publish(cache, *merged)) {
+			return;
+		}
+		if (!Publish(cache, cached)) {
+			return;
+		}
+		if (merged) {
+			merged->MarkBufferModified();
+		}
+	}
+	cached.alias_kept = true;
+	if (merged) {
+		merged->alias_kept = true;
+	}
+	Common::PerfSummary::Add(Common::PerfSummary::Counter::AliasKeeps);
+}
+
 } // namespace BcAlias
+
+// KYTY_IMG_ALIAS_KEEP (default 0, toggle img_alias_keep): a texture lookup that meets a GPU-written
+// raw block alias at ANOTHER address (a BC image and an uncompressed image whose ranges overlap,
+// see BcAlias) synchronises the two through guest memory and keeps both, instead of freeing the
+// other one. Freeing gave the same bytes (the freed image published its writes and the survivor
+// re-uploaded them) but every use of the other image created it again: PPSA38500 (GTA VI) samples
+// a 256x512 BC1 texture and a 256x2 texture inside its mip 0 every frame, both GPU-written, and the
+// cache recreated each ~700 times a second, with an image heap repoint per recreation.
+// Same-address pairs and storage requests keep the eviction (PPSA01341, RetireCpuWrittenBc).
+// KYTY_IMG_ALIAS_KEEP_VERIFY (toggle img_alias_verify, either arm): counts texture lookups whose
+// image overlaps a raw block alias holding newer, unpublished GPU writes (alias_stale_reads).
+static RenderFix AliasKeep {"sampled raw block aliases kept side by side", "KYTY_IMG_ALIAS_KEEP",
+                            "img_alias_keep", false};
+static RenderFix AliasKeepVerify {"raw block alias stale-read check", "KYTY_IMG_ALIAS_KEEP_VERIFY",
+                                  "img_alias_verify", false};
+namespace {
+// RenderFix::Enabled takes the toggle file's mutex; texture lookups read it once per GC tick.
+struct TickToggle {
+	uint64_t tick  = ~uint64_t {0};
+	bool     value = false;
+	bool     Get(const RenderFix& fix, uint64_t now) {
+		if (tick != now) {
+			tick  = now;
+			value = fix.Enabled();
+		}
+		return value;
+	}
+};
+TickToggle g_alias_keep;
+TickToggle g_alias_verify;
+} // namespace
 
 // KYTY_RETIRE_CPU_WRITTEN_BC (default 0, toggle retire_cpu_written_bc): 1 retires a BC image the
 // CPU wrote after its upload like a clean one when a raw block request overlaps it, so only the
@@ -1181,6 +1280,19 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		     static_cast<uint32_t>(cached.info.guest_format),
 		     static_cast<uint32_t>(cached.info.tile_mode), cached.info.bytes_per_block},
 		    static_cast<uint32_t>(binding) | (cached.IsGpuModified() ? 0x100u : 0u));
+		if (binding == BindingType::Texture &&
+		    requested.data.address != cached.info.data.address &&
+		    g_alias_keep.Get(AliasKeep, m_gc_tick)) {
+			AliasKeep.Hit("request 0x%llx %ux%u keeps 0x%llx %ux%u (write line %u)",
+			              static_cast<unsigned long long>(requested.data.address),
+			              requested.extent.width, requested.extent.height,
+			              static_cast<unsigned long long>(cached.info.data.address),
+			              cached.info.extent.width, cached.info.extent.height,
+			              cached.gpu_write_site);
+			BcAlias::Sync(*this, cached_id, merged_id);
+			return {merged_id};
+		}
+		Common::PerfSummary::Add(Common::PerfSummary::Counter::AliasEvicts);
 		BcAlias::Resolve(*this, cached_id, merged_id);
 		return {merged_id};
 	}
@@ -1209,6 +1321,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		                                 requested.mip_layout.begin() + shared_levels,
 		                                 cached.info.mip_layout.begin()))) {
 			if (safe_to_delete) {
+				const FreeSite free_site("overlap-tile", nullptr);
 				FreeImage(cached_id);
 			}
 			return {merged_id};
@@ -1309,10 +1422,12 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		m_slot_images[merged_id].binding.is_target |= cached.binding.is_target;
 		CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(view.mip),
 		             static_cast<uint32_t>(view.layer));
+		const FreeSite free_site("overlap-merge", nullptr);
 		FreeImage(cached_id);
 		return {merged_id};
 	}
 	if (requested.data.address >= cached.info.data.address && safe_to_delete) {
+		const FreeSite free_site("overlap-stale", nullptr);
 		FreeImage(cached_id);
 	}
 	return {merged_id};
@@ -1336,6 +1451,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	} else {
 		CopyImage(expanded_id, source_id);
 	}
+	const FreeSite free_site("expand", nullptr);
 	FreeImage(source_id);
 	return expanded_id;
 }
@@ -1351,6 +1467,7 @@ bool TextureCache::RetireThroughGuestMemory(ImageId replacement_id, ImageId reti
 		return false;
 	}
 	InitializeImage(replacement_id);
+	const FreeSite free_site("retire-guest", nullptr);
 	FreeImage(retired_id);
 	return true;
 }
@@ -1451,6 +1568,7 @@ void TextureCache::InitializeImage(ImageId id) {
 		}
 		UploadImage(image, *source, source_offset);
 		image.ClearBufferModified();
+		image.upload_seq = Image::write_seqs.load(std::memory_order_relaxed);
 	}
 	image.RefreshComplete();
 }
@@ -1808,11 +1926,38 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				return {};
 			}
 		} else if (block_alias) {
+			const bool keep = desc.type == BindingType::Texture &&
+			                  g_alias_keep.Get(AliasKeep, m_gc_tick);
+			bool published = false;
 			for (const auto candidate: candidates) {
 				const auto& owner = m_slot_images[candidate];
 				if (candidate != result && owner.registered && !owner.IsCpuDirty() &&
 				    BcAlias::Matches(m_slot_images[result].info, owner.info)) {
+					if (keep && owner.info.data.address != desc.info.data.address) {
+						AliasKeep.Hit("image 0x%llx %ux%u keeps 0x%llx %ux%u (write line %u)",
+						              static_cast<unsigned long long>(desc.info.data.address),
+						              desc.info.extent.width, desc.info.extent.height,
+						              static_cast<unsigned long long>(owner.info.data.address),
+						              owner.info.extent.width, owner.info.extent.height,
+						              owner.gpu_write_site);
+						published |= owner.SafeToDownload();
+						BcAlias::Sync(*this, candidate, result);
+						continue;
+					}
+					Common::PerfSummary::Add(Common::PerfSummary::Counter::AliasEvicts);
 					BcAlias::Resolve(*this, candidate, result);
+				}
+			}
+			// A kept alias that published nothing still holds the guest bytes from before the
+			// publication: it takes them again on its next use, like a recreated image would.
+			if (published) {
+				for (const auto candidate: candidates) {
+					auto* owner = m_slot_images.try_get(candidate);
+					if (candidate != result && owner != nullptr && owner->registered &&
+					    !owner->IsGpuModified() && !owner->IsCpuDirty() && !owner->IsBufferModified() &&
+					    BcAlias::Matches(m_slot_images[result].info, owner->info)) {
+						owner->MarkBufferModified();
+					}
 				}
 			}
 		}
@@ -1833,6 +1978,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 						(void)BcAlias::Publish(*this, resolved);
 					}
 				}
+				const FreeSite free_site("find-levels", nullptr);
 				FreeImage(result);
 				result = {};
 			}
@@ -1862,6 +2008,25 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			// A depth-only target of a depth/stencil image renders its depth aspect.
 			desc.view_info.format =
 			    DepthTargetViewFormat(image.backing.format, desc.info.pixel_format);
+		}
+		if (desc.type == BindingType::Texture && g_alias_verify.Get(AliasKeepVerify, m_gc_tick)) {
+			const auto own = std::max(image.upload_seq, image.gpu_write_seq);
+			for (const auto candidate: candidates) {
+				const auto* other = m_slot_images.try_get(candidate);
+				if (candidate != result && other != nullptr && other->registered &&
+				    other->IsGpuModified() && other->gpu_write_seq > own &&
+				    other->info.data.address != image.info.data.address &&
+				    BcAlias::Matches(image.info, other->info)) {
+					Common::PerfSummary::Add(Common::PerfSummary::Counter::AliasStaleReads);
+					AliasKeepVerify.Hit("image 0x%llx %ux%u reads under alias 0x%llx %ux%u (write line %u)",
+					                    static_cast<unsigned long long>(image.info.data.address),
+					                    image.info.extent.width, image.info.extent.height,
+					                    static_cast<unsigned long long>(other->info.data.address),
+					                    other->info.extent.width, other->info.extent.height,
+					                    other->gpu_write_site);
+					break;
+				}
+			}
 		}
 		image.tick_accessed_last = m_gc_tick;
 		TouchImage(image);
@@ -2036,13 +2201,13 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 	}
 }
 
-void TextureCache::CommitGpuWrite(Image& image) {
+void TextureCache::CommitGpuWrite(Image& image, uint32_t site) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
 	image.ClearBufferModified();
 	image.RefreshComplete();
-	image.MarkGpuModified();
+	image.MarkGpuModified(site);
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -2667,6 +2832,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		if (owner == nullptr) {
 			continue;
 		}
+		const FreeSite free_site("unmap", nullptr);
 		FreeImage(id);
 	}
 }
@@ -2726,6 +2892,7 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			--deletions;
+			const FreeSite free_site("gc", nullptr);
 			FreeImage(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			if (m_total_used_memory < m_critical_gc_memory && aggressive) {

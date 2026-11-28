@@ -2434,6 +2434,103 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  // KYTY_IMG_ALIAS_KEEP (toggle img_alias_keep): a BC image and a raw 8-byte image inside its mip 0
+  // at another address, both GPU-written (GTA VI: 256x512 BC1 + 256x2 at +0x8000). A texture lookup
+  // of one evicted the other on every use; with the toggle both stay and the publication goes
+  // through guest memory. Needs KYTY_TOGGLE_FILE (main sets it for --alias-keep-only).
+  void CheckRawBlockAliasKeep() {
+    constexpr const char *name = "RawBlockAliasKeep";
+    constexpr uintptr_t base = 0x0000000238000000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t bc_size = 64ull * 128 * 8;
+    constexpr uint64_t raw_offset = 0x8000;
+    constexpr uint64_t raw_size = 256ull * 2 * 8;
+    const char *toggles = std::getenv("KYTY_TOGGLE_FILE");
+    Require(name, "toggle file", toggles != nullptr && toggles[0] != 0,
+            "KYTY_TOGGLE_FILE must name a writable file");
+    const auto set_keep = [&](bool keep) {
+      if (FILE *file = std::fopen(toggles, "w")) {
+        std::fputs(keep ? "img_alias_keep=1\n" : "img_alias_keep=0\n", file);
+        std::fclose(file);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    };
+    EnsureRuntimeContext();
+    GraphicContext graphics;
+    InitRuntimeContext(graphics, nullptr);
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "alias test allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "alias test mapping failed");
+    {
+      RenderContext context(graphics);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      auto bc = MakeLinearDesc(base, bc_size, vk::Format::eBc1RgbaUnormBlock,
+                               Prospero::BufferFormat::kBc1UNorm, Prospero::ImageType::kColor2D,
+                               {256, 512, 1}, 1, 8, 1);
+      auto raw = MakeLinearDesc(base + raw_offset, raw_size, vk::Format::eR16G16B16A16Unorm,
+                                Prospero::BufferFormat::k16_16_16_16UNorm,
+                                Prospero::ImageType::kColor2D, {256, 2, 1}, 1, 8, 1);
+      Require(name, "alias shapes", BcAlias::Matches(raw.info, bc.info),
+              "the test images are not raw block aliases");
+      const auto use = [&](TextureCache::ImageDesc &desc) {
+        auto copy = desc;
+        const auto id = cache.FindImage(copy);
+        (void)cache.FindTexture(id, copy);
+        return id;
+      };
+      for (const bool keep : {false, true}) {
+        set_keep(keep);
+        TextureCacheTestAccess::SkipFrames(cache, 1);
+        const auto bc_id = use(bc);
+        const auto raw_id = use(raw);
+        Require(name, "both created", bc_id && raw_id && bc_id != raw_id &&
+                    TextureCacheTestAccess::Contains(cache, bc_id) &&
+                    TextureCacheTestAccess::Contains(cache, raw_id),
+                "a clean sampled alias at another address evicted the other");
+        cache.MarkGpuWritten(bc_id);
+        cache.MarkGpuWritten(raw_id);
+        const auto again = use(raw);
+        Require(name, "lookup hit", again == raw_id, "the raw image was not found again");
+        const bool bc_alive = TextureCacheTestAccess::Contains(cache, bc_id);
+        if (!keep) {
+          Require(name, "baseline eviction", !bc_alive,
+                  "without the toggle the GPU-written BC alias must be evicted (published)");
+          continue;
+        }
+        Require(name, "kept alias", bc_alive, "img_alias_keep=1 evicted the BC alias");
+        const auto &bc_image = cache.GetImage(bc_id);
+        const auto &raw_image = cache.GetImage(raw_id);
+        Require(name, "published both",
+                !bc_image.IsGpuModified() && bc_image.IsBufferModified() &&
+                    !raw_image.IsGpuModified(),
+                "the kept alias still holds unpublished GPU writes");
+        const auto bc_again = use(bc);
+        Require(name, "kept identity", bc_again == bc_id,
+                "the kept BC image was recreated on its next use");
+        Require(name, "refreshed", !cache.GetImage(bc_id).IsBufferModified(),
+                "the kept BC image did not take the published bytes back");
+      }
+      // The publications left GPU-written guest bytes, and unmapping or destroying the caches
+      // reads them back through the guest GPU thread, which the harness does not run: this case
+      // runs alone (--alias-keep-only) and ends the process here.
+      scheduler.Finish();
+      std::printf("[host]    %-32s ok\n", name);
+      std::fflush(stdout);
+      std::_Exit(0);
+    }
+  }
+
   void CheckImageAllocationPressure() {
     constexpr const char *name = "ImageAllocationPressure";
     constexpr uintptr_t base = 0x0000000230000000ull;
@@ -62106,6 +62203,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--resolve-cache-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckResolveCache();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--alias-keep-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckRawBlockAliasKeep();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-allocation-pressure-only") == 0) {
