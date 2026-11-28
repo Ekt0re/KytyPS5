@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/pipeline/lookaheadFaults.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
 
+#include "common/guestFaultPcs.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -31,6 +32,7 @@
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/symbolDatabase.h"
+#include "loader/titlePatches.h"
 #include "loader/x64InstructionEmulator.h"
 
 #include <algorithm>
@@ -910,6 +912,42 @@ static void CheckGuestFaultFpEnv(const Common::HostException::ExceptionInfo& inf
 #endif
 }
 
+static thread_local std::chrono::steady_clock::time_point t_guest_fault_started {};
+
+// KYTY_GUEST_FAULT_PCS=1 (common/guestFaultPcs.h): the faulting pc and the first two stack
+// words that point into a loaded program (likely return addresses), for the readback site table.
+static void BeginGuestFaultPcs(const Common::HostException::ExceptionInfo& info, bool write) {
+	Common::GuestFaultPcs::Site site;
+	site.pc    = info.exception_address;
+	site.write = write;
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+	const auto* context = static_cast<const ucontext_t*>(info.native_context);
+	if (context != nullptr) {
+		const auto* stack = reinterpret_cast<const uint64_t*>(context->uc_mcontext.gregs[REG_RSP]);
+		auto*       linker = Common::Singleton<RuntimeLinker>::Instance();
+		int         found  = 0;
+		for (int i = 0; i < 48 && found < 2 && stack != nullptr; i++) {
+			const uint64_t word = stack[i];
+			if (word >= 0x100000000ull && word < 0x7f0000000000ull &&
+			    linker->FindProgramByAddr(word) != nullptr) {
+				site.ret[found++] = word;
+			}
+		}
+	}
+#endif
+	Common::GuestFaultPcs::Begin(site, info.access_violation_vaddr);
+	t_guest_fault_started = std::chrono::steady_clock::now();
+}
+
+static void EndGuestFaultPcs() {
+	if (Common::GuestFaultPcs::Enabled() && Common::GuestFaultPcs::t_pending.active) {
+		Common::GuestFaultPcs::End(static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+		                                                          t_guest_fault_started)
+		        .count()));
+	}
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 	CheckGuestFaultFpEnv(exception_info);
@@ -929,6 +967,13 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Write: access = GpuAccess::Write; break;
 			case CoreAccess::Execute: access = GpuAccess::Execute; break;
 			case CoreAccess::Unknown: return false;
+		}
+		// Title patch LABEL_LOADS (titlePatches.h): a GTA VI timeline-label poll on a GPU-dirty
+		// page reads the label from the backing instead of waiting for a copy-back.
+		if (access == GpuAccess::Read &&
+		    TitlePatches::TryServeLabelLoad(info->exception_address, info->access_violation_vaddr,
+		                                    info->native_context)) {
+			return true;
 		}
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
@@ -956,10 +1001,16 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;
 		}
+		if (Common::GuestFaultPcs::Enabled()) {
+			BeginGuestFaultPcs(*info, access == GpuAccess::Write);
+		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+			EndGuestFaultPcs();
+			TitlePatches::VerifyLabelLoad(info->access_violation_vaddr);
 			return true;
 		}
+		EndGuestFaultPcs();
 		// A guest range briefly unmapped while the emulator replaced its mapping: wait until it
 		// is mapped again and retry the access. A retry that then hits GPU tracking comes back
 		// here and is resolved above.
@@ -1602,6 +1653,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	const auto libc_path = Libs::LibKernel::FileSystem::GetRealFilename("/app0/sce_module/libc.prx");
 	auto* libc = Common::File::IsFileExisting(libc_path) ? LoadProgram(libc_path) : nullptr;
 	RelocateAll();
+	TitlePatches::Apply(m_programs.empty() ? nullptr : m_programs.front());
 
 	if (!game_patch.empty()) {
 		if (!GamePatch::Apply(game_patch, m_programs.empty() ? nullptr : m_programs.front(),
