@@ -9,6 +9,7 @@
 #include "common/faultReport.h"
 #include "common/logging/log.h"
 #include "common/cpuReplay.h"
+#include "common/nullBackend.h"
 #include "common/perfSummary.h"
 #include "common/profiler.h"
 #include "common/runtimeToggles.h"
@@ -40,6 +41,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -171,7 +173,8 @@ void GuestGpu::ReleaseRewind(const uint32_t* rewind) {
 void GuestGpu::Prescan(uint32_t queue_id, std::span<const uint32_t> commands) {
 	// Diagnostic switch for comparisons.
 	static const bool disabled = std::getenv("KYTY_NO_TRANSLATE_AHEAD") != nullptr;
-	if (disabled) {
+	// KYTY_NULL_GPU: nothing is translated or run.
+	if (disabled || Common::NullBackend::Enabled()) {
 		return;
 	}
 	struct Sink final: ComputePrescanSink {
@@ -323,6 +326,10 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
+	// KYTY_NULL_GPU: nothing is recorded, so nothing is submitted.
+	if (Common::NullBackend::Enabled()) {
+		return;
+	}
 	GetScheduler().Flush();
 	// The occlusion counters reach a guest that polls them without waiting for a later fence.
 	m_renderer.GetOcclusionQueries().Publish();
@@ -451,6 +458,44 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	}
 }
 
+// KYTY_NULL_GPU: GDS (64 KiB) lives on the CPU; only CP packets touch it, since nothing else runs.
+static constexpr uint32_t NullGdsDwords = 0x10000u / 4u;
+static uint32_t*          NullGds() {
+	static uint32_t gds[NullGdsDwords] {};
+	return gds;
+}
+
+// KYTY_NULL_GPU: CP DMA done by the CPU. Addresses are guest addresses, which the host maps 1:1;
+// GDS offsets are in bytes.
+static void NullDmaData(bool dst_gds, uint64_t dst, bool src_immediate, bool src_gds, uint64_t src,
+                        uint32_t num_bytes) {
+	Common::NullBackend::Add(Common::NullBackend::Counter::DmaBytes, num_bytes);
+	auto* const gds = reinterpret_cast<uint8_t*>(NullGds());
+	if (dst_gds) {
+		if (dst >= NullGdsDwords * 4u) {
+			return;
+		}
+		num_bytes = static_cast<uint32_t>(std::min<uint64_t>(num_bytes, NullGdsDwords * 4u - dst));
+	}
+	auto* const out = dst_gds ? gds + dst : reinterpret_cast<uint8_t*>(dst);
+	if (src_immediate) {
+		const auto value = static_cast<uint32_t>(src);
+		for (uint32_t offset = 0; offset + 4u <= num_bytes; offset += 4u) {
+			std::memcpy(out + offset, &value, 4u);
+		}
+		return;
+	}
+	if (src_gds) {
+		if (src >= NullGdsDwords * 4u) {
+			std::memset(out, 0, num_bytes);
+			return;
+		}
+		num_bytes = static_cast<uint32_t>(std::min<uint64_t>(num_bytes, NullGdsDwords * 4u - src));
+	}
+	const auto* const in = src_gds ? gds + src : reinterpret_cast<const uint8_t*>(src);
+	std::memmove(out, in, num_bytes);
+}
+
 void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_num,
                                  uint32_t write_control) {
 	const uint32_t dst_sel = ((write_control >> 30u) & 0x1u) | ((write_control >> 7u) & 0x1eu);
@@ -467,6 +512,14 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 
 	// A GDS destination is a 16-bit DWORD offset.
 	if (dst_sel == 6) {
+		if (Common::NullBackend::Enabled()) {
+			for (uint32_t i = 0; i < dw_num; i++, dst += !write_one_address) {
+				if ((dst & 0xffffu) < NullGdsDwords) {
+					NullGds()[dst & 0xffffu] = src[i];
+				}
+			}
+			return;
+		}
 		for (uint32_t i = 0; i < dw_num; i++, dst += !write_one_address) {
 			m_renderer.GetBufferCache().FillBuffer((dst & 0xffffu) * 4u, 4u, src[i], true);
 		}
@@ -546,6 +599,15 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	bool dst_gds = false;
 	if (!decode_gds(dst_sel, dst_gds)) {
 		EXIT("unsupported dmaData destination selector 0x%02" PRIx8 "\n", dst_sel);
+	}
+	if (Common::NullBackend::Enabled()) {
+		bool src_gds = false;
+		if (src_sel != 2 && !decode_gds(src_sel, src_gds)) {
+			EXIT("unsupported dmaData source selector 0x%02" PRIx8 "\n", src_sel);
+		}
+		NullDmaData(dst_gds, dst_address_or_offset, src_sel == 2, src_gds,
+		            src_address_or_offset_or_immediate, num_bytes);
+		return;
 	}
 	auto& buffer_cache = m_renderer.GetBufferCache();
 	if (!dst_gds) {
@@ -778,7 +840,9 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		case SubmissionType::SuspendPoint:
 			// Age caches at the frame boundary, not once per command list.
-			m_renderer.RunGarbageCollector();
+			if (!Common::NullBackend::Enabled()) {
+				m_renderer.RunGarbageCollector();
+			}
 			cp.BufferFlush();
 			cp.Reset();
 			// Like completion labels, the point has executed once the CP has submitted every
@@ -1101,6 +1165,10 @@ void CommandProcessor::CountDraw() {
 }
 
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
+	if (Common::NullBackend::Enabled()) {
+		Common::NullBackend::Add(Common::NullBackend::Counter::Draws);
+		return;
+	}
 	CountDraw();
 	args.index_type_and_size = m_index_type_and_size;
 	if (args.instance_count == 0) {
@@ -1230,6 +1298,10 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
                                           const volatile uint32_t* count_addr,
                                           uint32_t stride_in_bytes, IndirectDrawRegisters registers,
                                           uint32_t draw_initiator, bool indexed) {
+	if (Common::NullBackend::Enabled()) {
+		Common::NullBackend::Add(Common::NullBackend::Counter::Draws);
+		return;
+	}
 	CountDraw();
 	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != (indexed ? 0u : 2u));
 	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
@@ -1378,6 +1450,10 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
+	if (Common::NullBackend::Enabled()) {
+		Common::NullBackend::Add(Common::NullBackend::Counter::Dispatches);
+		return;
+	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
 	                                              thread_group_z, mode, IsAsyncComputeQueue());
@@ -1385,11 +1461,19 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 	EXIT_NOT_IMPLEMENTED(IsAsyncComputeQueue());
+	if (Common::NullBackend::Enabled()) {
+		Common::NullBackend::Add(Common::NullBackend::Counter::Pssr);
+		return;
+	}
 	m_renderer.GetRenderExecutor().ProcessPssr(CurrentBuffer(), request);
 }
 
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
+	if (Common::NullBackend::Enabled()) {
+		Common::NullBackend::Add(Common::NullBackend::Counter::Dispatches);
+		return;
+	}
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		vk::DispatchIndirectCommand args;
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
@@ -1402,6 +1486,10 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
+	if (Common::NullBackend::Enabled()) {
+		Common::NullBackend::Add(Common::NullBackend::Counter::Draws);
+		return;
+	}
 	CountDraw();
 	if (args.instance_count == 0) {
 		args.instance_count = NumInstances();
@@ -1437,6 +1525,44 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	if (address == nullptr || interrupt_selector == 4 ||
 	    (interrupt_selector == 1 && !IsAsyncComputeQueue())) {
 		data_sel = 0;
+	}
+	if (Common::NullBackend::Enabled()) {
+		// Written now, in packet order: the CP reaching the packet is the GPU finishing the work
+		// before it. The interrupt is raised here too (no host tick will ever complete it).
+		switch (data_sel) {
+			case 0: break;
+			case 1: {
+				const auto value = static_cast<uint32_t>(data);
+				NoteLabelWrite(address, value, sizeof(value));
+				std::memcpy(address, &value, sizeof(value));
+				Common::NullBackend::Add(Common::NullBackend::Counter::Labels);
+				break;
+			}
+			case 3:
+				data = Sync::ReadReferenceClock();
+				Common::NullBackend::Add(Common::NullBackend::Counter::Timestamps);
+				std::memcpy(address, &data, sizeof(data));
+				break;
+			case 2:
+				NoteLabelWrite(address, data, sizeof(data));
+				std::memcpy(address, &data, sizeof(data));
+				Common::NullBackend::Add(Common::NullBackend::Counter::Labels);
+				break;
+			case 5: {
+				const auto gds   = static_cast<uint32_t>(data);
+				const auto first = gds & 0xffffu;
+				const auto count = std::min<uint32_t>(gds >> 16u, NullGdsDwords - first);
+				std::memcpy(address, NullGds() + first, uint64_t {count} * 4u);
+				Common::NullBackend::Add(Common::NullBackend::Counter::GdsReads);
+				break;
+			}
+			default: EXIT("unknown release_mem data selector: %" PRIu32 "\n", data_sel);
+		}
+		if (interrupt) {
+			m_renderer.TriggerInterrupt(m_interrupt_event_id, interrupt_context_id);
+			Common::NullBackend::Add(Common::NullBackend::Counter::Interrupts);
+		}
+		return;
 	}
 	// A GL2 writeback makes GPU writes CPU-visible even without a signal.
 	if (gl2_writeback) {
@@ -1494,6 +1620,9 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 }
 
 void CommandProcessor::WriteBackImages() {
+	if (Common::NullBackend::Enabled()) {
+		return;
+	}
 	// GPU-written images are copied back without holding any signal: a held signal exposes the host
 	// GPU's speed. Guest accesses to them wait for the copies.
 	if (m_renderer.GetTextureCache().WriteBackImages()) {
@@ -1551,7 +1680,9 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				     "\n",
 				     event_index, event_address);
 			}
-			if (auto& queries = m_renderer.GetOcclusionQueries(); queries.Enabled()) {
+			if (Common::NullBackend::Enabled()) {
+				Common::NullBackend::Add(Common::NullBackend::Counter::OcclusionDumps);
+			} else if (auto& queries = m_renderer.GetOcclusionQueries(); queries.Enabled()) {
 				queries.Dump(event_address);
 				break;
 			}
@@ -1593,6 +1724,14 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		LOGF("CommandProcessor::Flip()\n");
 	}
 	NoteGuestSync();
+	if (Common::NullBackend::Enabled()) {
+		// Shown at once: no vblank wait, nothing presented (videoOut.cpp).
+		const auto request =
+		    Sync::PrepareVideoOutFlip(CurrentBuffer(), handle, index, flip_mode, flip_arg);
+		m_renderer.GetVideoOut().CompleteFlip(request);
+		Common::NullBackend::Add(Common::NullBackend::Counter::Flips);
+		return;
+	}
 	m_renderer.GetOcclusionQueries().Publish();
 	if (auto* ray_tracing = m_renderer.GetRayTracing(); ray_tracing != nullptr) {
 		ray_tracing->NoteFlip();
@@ -1608,6 +1747,11 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	if (Common::NullBackend::Enabled()) {
+		m_renderer.GetVideoOut().CompleteFlip(request_id);
+		Common::NullBackend::Add(Common::NullBackend::Counter::Flips);
+		return;
+	}
 	GetScheduler().DeferPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();

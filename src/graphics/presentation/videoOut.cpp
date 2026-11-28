@@ -6,6 +6,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/nullBackend.h"
 #include "common/perfSummary.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -242,6 +243,8 @@ public:
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
 	bool Flip();
+	// KYTY_NULL_GPU: waits up to `micros` for a request to become ready to flip.
+	void WaitReady(uint32_t micros);
 	void Wait(VideoOutConfig& cfg, int index);
 	// Every request of every port is done.
 	void WaitAll();
@@ -270,6 +273,7 @@ private:
 	Common::Mutex        m_mutex;
 	Common::CondVar      m_submit_slot_cond_var;
 	Common::CondVar      m_done_cond_var;
+	Common::CondVar      m_ready_cond_var; // KYTY_NULL_GPU: a request became ready.
 	std::list<Request>   m_requests;
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
@@ -829,6 +833,37 @@ void VideoOutDriver::Impl::VblankEnd() {
 	}
 }
 
+// KYTY_NULL_GPU: one line every 5 s with what the null GPU did in that interval.
+static void NullReport() {
+	using Common::NullBackend::Counter;
+	static auto     last = std::chrono::steady_clock::now();
+	static uint64_t previous[static_cast<uint32_t>(Counter::Count)] {};
+	const auto      now = std::chrono::steady_clock::now();
+	const double    secs = std::chrono::duration<double>(now - last).count();
+	if (secs < 5.0) {
+		return;
+	}
+	last = now;
+	uint64_t delta[static_cast<uint32_t>(Counter::Count)] {};
+	for (uint32_t i = 0; i < static_cast<uint32_t>(Counter::Count); i++) {
+		const auto value = Common::NullBackend::Get(static_cast<Counter>(i));
+		delta[i]         = value - previous[i];
+		previous[i]      = value;
+	}
+	const auto per_flip = [&](Counter c) {
+		const auto flips = delta[static_cast<uint32_t>(Counter::Flips)];
+		return flips == 0 ? 0.0 : static_cast<double>(delta[static_cast<uint32_t>(c)]) / flips;
+	};
+	std::printf("NULLGPU: %.1f s fps %.2f | per flip: draws %.0f dispatches %.0f pssr %.1f labels %.1f "
+	            "timestamps %.1f gds_reads %.1f interrupts %.1f occlusion_dumps %.1f dma_kb %.1f\n",
+	            secs, static_cast<double>(delta[static_cast<uint32_t>(Counter::Flips)]) / secs,
+	            per_flip(Counter::Draws), per_flip(Counter::Dispatches), per_flip(Counter::Pssr),
+	            per_flip(Counter::Labels), per_flip(Counter::Timestamps), per_flip(Counter::GdsReads),
+	            per_flip(Counter::Interrupts), per_flip(Counter::OcclusionDumps),
+	            per_flip(Counter::DmaBytes) / 1024.0);
+	std::fflush(stdout);
+}
+
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	using Clock       = std::chrono::steady_clock;
 	const auto period = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
@@ -836,7 +871,20 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	std::chrono::nanoseconds total_wait {};
 	while (!token.stop_requested()) {
 		const auto sleep_begin = Clock::now();
-		if (total_wait.count() > 0) {
+		if (Common::NullBackend::Enabled()) {
+			// No vsync: flips are shown as soon as they are ready, between vblanks too. Vblank
+			// events keep their real-time period.
+			const auto deadline = sleep_begin + total_wait;
+			for (auto now = sleep_begin; now < deadline && !token.stop_requested();
+			     now      = Clock::now()) {
+				const auto left =
+				    std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+				m_flip_queue.WaitReady(static_cast<uint32_t>(std::clamp<int64_t>(left, 1, 2000)));
+				while (m_flip_queue.Flip()) {
+				}
+			}
+			NullReport();
+		} else if (total_wait.count() > 0) {
 			Common::Thread::SleepNano(static_cast<uint64_t>(total_wait.count()));
 		}
 		if (token.stop_requested()) {
@@ -889,7 +937,9 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 				cfg.flip_status.flipPendingNum--;
 				cfg.flip_status.gcQueueNum -= it->source == FlipRequestSource::GpuEop;
 				if (it->state == RequestState::Ready) {
-					m_presenter.Discard(*it->frame);
+					if (it->frame != nullptr) {
+						m_presenter.Discard(*it->frame);
+					}
 					it = queue->erase(it);
 				} else {
 					auto cancelled = it++;
@@ -1071,7 +1121,9 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		return;
 	}
 	Graphics::Presenter::Frame* frame = nullptr;
-	if (special) {
+	if (Common::NullBackend::Enabled()) {
+		// Nothing was rendered: no frame is made or presented.
+	} else if (special) {
 		frame = &m_presenter.PrepareBlankFrame(m_width, m_height,
 		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, &buffer);
 	} else {
@@ -1098,6 +1150,9 @@ void FlipQueue::Complete(uint64_t request_id) {
 	                            [request_id](const auto& r) { return r.id == request_id; });
 	if (request != m_requests.end()) {
 		request->state = RequestState::Ready;
+		if (Common::NullBackend::Enabled()) {
+			m_ready_cond_var.Signal();
+		}
 		m_mutex.Unlock();
 		return;
 	}
@@ -1122,6 +1177,14 @@ void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 			EXIT("video-out queue is saturated by CPU flips queued behind the current EOP\n");
 		}
 		m_submit_slot_cond_var.Wait(&m_mutex);
+	}
+}
+
+void FlipQueue::WaitReady(uint32_t micros) {
+	Common::LockGuard lock(m_mutex);
+	if (std::none_of(m_requests.begin(), m_requests.end(),
+	                 [](const auto& r) { return r.state == RequestState::Ready; })) {
+		m_ready_cond_var.WaitFor(&m_mutex, micros);
 	}
 }
 
@@ -1218,7 +1281,8 @@ bool FlipQueue::Flip() {
 		auto&             r = requests[i];
 		Common::LockGuard lock(r.cfg->mutex);
 		due &= r.cfg->generation == r.generation;
-		if (r.id == group) {
+		// KYTY_NULL_GPU: flips are not held for the vblank (no vsync).
+		if (r.id == group && !Common::NullBackend::Enabled()) {
 			due &= IsFlipDueLocked(*r.cfg);
 		}
 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
@@ -1234,7 +1298,7 @@ bool FlipQueue::Flip() {
 		if (hidden != nullptr) {
 			m_presenter.Discard(*hidden);
 		}
-		if (layer_count != 0) {
+		if (layer_count != 0 && !Common::NullBackend::Enabled()) {
 			m_presenter.Present(std::span(layers.data(), layer_count));
 		}
 		if (requests[0].cfg->bus == 0) {
