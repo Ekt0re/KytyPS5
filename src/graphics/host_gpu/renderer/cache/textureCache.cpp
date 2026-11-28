@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/renderFix.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
+#include "graphics/host_gpu/renderer/cache/imageChurnStats.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -252,6 +253,11 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	RegisterImage(id);
 	LogLargeImageExtent(info);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::ImagesCreated);
+	ImageChurnStats::Created({.address = info.data.address,
+	                          .width   = info.extent.width,
+	                          .height  = info.extent.height,
+	                          .format  = static_cast<uint32_t>(info.pixel_format),
+	                          .levels  = info.resources.levels});
 	return id;
 }
 
@@ -360,6 +366,7 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 	DetachImage(id);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::ImagesDestroyed);
+	ImageChurnStats::Destroyed();
 	if (m_scheduler.Active()) {
 		m_scheduler.DeferRelease([this, id] { m_slot_images.erase(id); });
 	} else {
@@ -1065,20 +1072,42 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	                      requested.BlockExtent() == cached.info.BlockExtent() &&
 	                      requested.resources.levels == cached.info.resources.levels &&
 	                      requested.resources.layers < cached.info.resources.layers;
+	// A BC image and a raw block request that start at different addresses are aliases only when
+	// one has bytes the other must see: the request writes (a raw storage view of a mip, which sits
+	// inside the chain) or the cached image holds GPU writes. Two images the GPU only samples read
+	// the same guest bytes and stay side by side.
+	// - Fixes PPSA38500 (GTA VI): its streamer packs small textures a few KiB apart while their
+	//   images span a whole mip chain; a sampled 4x4 RGBA16 texture and its BC1 neighbours evicted
+	//   each other on every use, and the cache recreated ~12,000 images a second.
+	// - Keeps PPSA01341 working: compute writes mip 0 of a BC texture through a raw storage view at
+	//   an offset inside the chain (see RetireCpuWrittenBc below); storage requests stay aliases.
+	const bool alias_pair =
+	    !raw_view && BcAlias::Matches(requested, cached.info) &&
+	    (requested.data.address == cached.info.data.address || binding == BindingType::Storage ||
+	     cached.IsGpuModified());
 	// A BC image the CPU wrote after its upload is never written back, so it is retired like a
 	// clean one. As a view, the next GPU write of the request would mark its whole mip chain
 	// GPU-written, levels the request does not cover included, and a later read-back would write
 	// those stale levels over whatever the guest keeps there now. An image that may only be
 	// CPU-dirty can still hold GPU writes and stays.
-	if (!raw_view && BcAlias::Matches(requested, cached.info) && !cached.IsMaybeCpuDirty() &&
-	    cached.IsCpuDirty()) {
+	if (alias_pair && !cached.IsMaybeCpuDirty() && cached.IsCpuDirty()) {
 		RetireCpuWrittenBc.Hit("BC image 0x%llx %ux%u, %u levels",
 		                       static_cast<unsigned long long>(cached.info.data.address),
 		                       cached.info.extent.width, cached.info.extent.height,
 		                       cached.info.resources.levels);
 	}
-	if (!raw_view && BcAlias::Matches(requested, cached.info) &&
+	if (alias_pair &&
 	    (RetireCpuWrittenBc.Enabled() ? !cached.IsMaybeCpuDirty() : !cached.IsCpuDirty())) {
+		ImageChurnStats::AliasEvict(
+		    {requested.data.address, requested.data.size, requested.extent.width,
+		     requested.extent.height, requested.resources.levels, requested.resources.layers,
+		     static_cast<uint32_t>(requested.guest_format), static_cast<uint32_t>(requested.tile_mode),
+		     requested.bytes_per_block},
+		    {cached.info.data.address, cached.info.data.size, cached.info.extent.width,
+		     cached.info.extent.height, cached.info.resources.levels, cached.info.resources.layers,
+		     static_cast<uint32_t>(cached.info.guest_format),
+		     static_cast<uint32_t>(cached.info.tile_mode), cached.info.bytes_per_block},
+		    static_cast<uint32_t>(binding) | (cached.IsGpuModified() ? 0x100u : 0u));
 		BcAlias::Resolve(*this, cached_id, merged_id);
 		return {merged_id};
 	}
