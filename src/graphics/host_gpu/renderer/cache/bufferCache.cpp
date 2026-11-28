@@ -1652,7 +1652,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     ImageId image) {
-	Common::FaultStats::SetFrame(static_cast<uint32_t>(m_scheduler.Context().GetGpu().GetFrameNum()));
+	if (m_scheduler.Context().HasGpu()) {
+		Common::FaultStats::SetFrame(static_cast<uint32_t>(m_scheduler.Context().GetGpu().GetFrameNum()));
+	}
 	if (buffer.IsZeroCopy()) {
 		// Guest memory is the buffer: nothing to upload. A write still marks the range GPU-owned
 		// until it finishes, which clears its CPU-dirty state first (the tracker keeps them apart).

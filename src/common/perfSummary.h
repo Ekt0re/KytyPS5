@@ -197,6 +197,11 @@ enum class Counter {
 	HeapProbesSkipped,  // KYTY_HEAP_PROBE_SKIP: changed-range probes kept without an intern.
 	HeapProbesUpdated,  // Changed-range probes interned again.
 	HeapProbeNs,        // Nanoseconds in ImageHeap::UpdateProbes with probes to visit.
+	// Raw block aliases at different addresses (TextureCache, KYTY_IMG_ALIAS_KEEP / img_alias_keep).
+	AliasEvicts,        // Images freed because a sampled raw block alias at another address won.
+	AliasKeeps,         // Such pairs kept side by side, synchronised through guest memory instead.
+	AliasPublishes,     // GPU-written images downloaded to guest memory by either path.
+	AliasStaleReads,    // KYTY_IMG_ALIAS_KEEP_VERIFY: uses of an image whose alias holds newer GPU writes.
 	Count
 };
 
