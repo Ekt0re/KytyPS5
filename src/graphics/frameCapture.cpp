@@ -2,6 +2,8 @@
 
 #include "common/common.h"
 #include "common/compilePause.h"
+#include "common/cpuReplay.h"
+#include "common/perfSummary.h"
 #include "common/threads.h"
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
@@ -389,7 +391,6 @@ public:
 
 	static bool Dirty(uint64_t entry) { return ((entry >> 55u) & 1u) != 0; }
 
-private:
 	static bool Clear() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 		const int file = open("/proc/self/clear_refs", O_WRONLY | O_CLOEXEC);
@@ -402,6 +403,7 @@ private:
 #endif
 	}
 
+private:
 	int m_pagemap = -1;
 };
 
@@ -948,10 +950,47 @@ void RecordCall(CallKind kind, std::initializer_list<int64_t> args) {
 
 // Replay ----------------------------------------------------------------------------------------
 
+// CPU-only replay (KYTY_REPLAY_CPU_ONLY=1): what the GPU command thread had done at a point of
+// the pass (a flip, its start or end).
+struct CpuSample {
+	uint64_t                                  wall_ns = 0;
+	Common::PerfSummary::GpuThreadSample      gpu;
+	Common::CpuPhases::Totals                 phases;
+	std::array<uint64_t, 10>                  counters {}; // CpuCounters
+};
+
+// PerfSummary counters a CPU-only replay reports per pass and frame.
+constexpr std::array<std::pair<Common::PerfSummary::Counter, const char*>, 10> CpuCounters {{
+    {Common::PerfSummary::Counter::Draws, "draws"},
+    {Common::PerfSummary::Counter::Dispatches, "dispatches"},
+    {Common::PerfSummary::Counter::TextureLookups, "texture_lookups"},
+    {Common::PerfSummary::Counter::BufferLookups, "buffer_lookups"},
+    {Common::PerfSummary::Counter::PipelineLookups, "pipeline_lookups"},
+    {Common::PerfSummary::Counter::PipelinesCreated, "pipelines_created"},
+    {Common::PerfSummary::Counter::DescriptorWrites, "descriptor_writes"},
+    {Common::PerfSummary::Counter::ImageBarriers, "image_barriers"},
+    {Common::PerfSummary::Counter::RbCalls, "readbacks"},
+    {Common::PerfSummary::Counter::HeapRebinds, "heap_rebinds"},
+}};
+
+CpuSample TakeCpuSample(uint64_t now_ns) {
+	namespace Perf = Common::PerfSummary;
+	CpuSample sample;
+	sample.wall_ns    = now_ns;
+	sample.gpu        = Perf::ReadGpuThread();
+	sample.phases     = Common::CpuPhases::Read();
+	for (size_t i = 0; i < CpuCounters.size(); i++) {
+		sample.counters[i] = Perf::Value(CpuCounters[i].first);
+	}
+	return sample;
+}
+
 struct ReplayState {
-	std::vector<uint64_t> flip_times;
-	std::mutex            mutex;
-	std::atomic<bool>     replaying {false};
+	std::vector<uint64_t>  flip_times;
+	std::vector<CpuSample> flip_samples; // CPU-only replay: at each flip
+	bool                   cpu_only = false;
+	std::mutex             mutex;
+	std::atomic<bool>      replaying {false};
 };
 
 ReplayState& Replay() {
@@ -1362,6 +1401,7 @@ struct Pacing {
 	std::array<uint64_t, GuestGpu::PacingQueues> packets {};
 	uint64_t                                     timeouts = 0; // gave up after the time limit
 	uint64_t                                     stalls   = 0; // the GPU could not get there
+	uint64_t                                     releases = 0; // CPU-only: stalls answered by releasing waits
 	bool                                         paced    = false; // the capture has packet counts
 };
 
@@ -1376,6 +1416,14 @@ public:
 			packets += gpu.ExecutedPackets(queue) + gpu.CompletedSubmissions(queue);
 		}
 		const auto parks = gpu.Parks();
+		// CPU-only replay: no GPU work is in flight that could release a parked queue, so a queue
+		// still blocked after the GPU thread's next retry waits for memory the GPU would have
+		// written (a label, read back in the game): only the following calls bring it. Its
+		// retries execute packets again, so the packet rule below does not see it.
+		if (Common::NullGpu::Enabled()) {
+			if (m_first_parks == UINT64_MAX) m_first_parks = parks;
+			if (parks >= m_first_parks + 2) return true;
+		}
 		if (packets != m_packets) {
 			m_packets = packets;
 			m_parks   = parks;
@@ -1393,6 +1441,7 @@ public:
 private:
 	uint64_t                              m_packets = UINT64_MAX;
 	uint64_t                              m_parks   = 0;
+	uint64_t                              m_first_parks = UINT64_MAX;
 	std::chrono::steady_clock::time_point m_since {};
 };
 
@@ -1409,6 +1458,10 @@ void WaitFor(const std::vector<Wait>& waits, Pacing& pacing, uint64_t ordinal) {
 	const auto limit    = std::chrono::milliseconds(EnvNumber("KYTY_REPLAY_WAIT_MS", 20000));
 	const auto deadline = std::chrono::steady_clock::now() + limit;
 	StallWatch watch;
+	uint32_t   releases = 0;
+	struct ClearReleases {
+		~ClearReleases() { Gpu().SetWaitReleases(0); }
+	} clear_releases;
 	for (const auto& wait: waits) {
 		if (wait.queue >= GuestGpu::PacingQueues) continue;
 		// Packet counts say the same more precisely, also with commands in flight at the start.
@@ -1421,6 +1474,15 @@ void WaitFor(const std::vector<Wait>& waits, Pacing& pacing, uint64_t ordinal) {
 		};
 		while (!reached()) {
 			if (watch.Stalled()) {
+				// CPU-only replay: the queues wait for bytes the GPU would have written; the
+				// recorded run got past these packets, so let one wait per stalled queue go.
+				if (Common::NullGpu::Enabled() && releases < 4096) {
+					releases++;
+					pacing.releases++;
+					gpu.SetWaitReleases(GuestGpu::PacingQueues);
+					watch = StallWatch();
+					continue;
+				}
 				if (pacing.stalls++ < 20 && std::getenv("KYTY_REPLAY_DEBUG") != nullptr) {
 					std::string text;
 					for (const auto& other: waits) {
@@ -1435,7 +1497,17 @@ void WaitFor(const std::vector<Wait>& waits, Pacing& pacing, uint64_t ordinal) {
 				return;
 			}
 			if (std::chrono::steady_clock::now() > deadline) {
-				pacing.timeouts++;
+				if (pacing.timeouts++ < 5 && std::getenv("KYTY_REPLAY_DEBUG") != nullptr) {
+					std::string text;
+					for (const auto& other: waits) {
+						if (other.kind != Wait::Packets || other.queue >= GuestGpu::PacingQueues) continue;
+						text += fmt::format(" q{} {}/{}", other.queue,
+						                    gpu.ExecutedPackets(other.queue) - pacing.packets[other.queue],
+						                    other.completed);
+					}
+					std::printf("[replay] timeout before call %" PRIu64 ":%s parks %" PRIu64 "\n%s", ordinal,
+					            text.c_str(), static_cast<uint64_t>(gpu.Parks()), gpu.DescribeUnfinished().c_str());
+				}
 				return;
 			}
 			std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -1462,6 +1534,324 @@ bool WaitForGpu() {
 		std::this_thread::sleep_for(std::chrono::microseconds(200));
 	}
 }
+
+
+// CPU-only replay report: the GPU command thread's CPU time, instructions and phases per pass
+// and per frame (flip to flip), and their spread over the steady passes.
+class CpuReport {
+public:
+	explicit CpuReport(bool on): m_on(on) {
+		// KYTY_REPLAY_RESTORE_DIRTY=1 (Linux): also restore before each pass the chunks the pass
+		// wrote outside the recorded memory (labels and other command-thread stores), found by
+		// soft-dirty bits. Clearing them makes the first store to every page fault once, inside
+		// the pass, so it is off by default.
+		if (on && EnvNumber("KYTY_REPLAY_RESTORE_DIRTY", 0) != 0) {
+			m_dirty = m_soft.Start();
+			std::printf("[cpu-replay] restore of written chunks by soft-dirty bits: %s\n",
+			            m_dirty ? "on" : "unavailable");
+		}
+		// KYTY_REPLAY_ARMS="a=1,b=0|a=0" (with KYTY_TOGGLE_FILE): runtime-toggle sets compared in
+		// one replay. The first pass of each arm warms up; then the arms take turns, ABBA.
+		if (const char* arms = std::getenv("KYTY_REPLAY_ARMS"); on && arms != nullptr && arms[0] != 0) {
+			const char* toggles = std::getenv("KYTY_TOGGLE_FILE");
+			if (toggles == nullptr || toggles[0] == 0) Fatal("KYTY_REPLAY_ARMS needs KYTY_TOGGLE_FILE");
+			m_toggle_file = toggles;
+			std::string text = arms;
+			for (size_t start = 0;;) {
+				const auto end = text.find('|', start);
+				m_arms.push_back(text.substr(start, end == std::string::npos ? std::string::npos : end - start));
+				if (end == std::string::npos) break;
+				start = end + 1;
+			}
+			m_arm_figures.resize(m_arms.size());
+			for (size_t i = 0; i < m_arms.size(); i++) {
+				std::printf("[cpu-replay] arm %c: %s\n", static_cast<char>('A' + i),
+				            m_arms[i].empty() ? "(defaults)" : m_arms[i].c_str());
+			}
+		}
+	}
+
+	[[nodiscard]] bool HasArms() const { return !m_arms.empty(); }
+
+	// The arm of a pass: warm-up passes A, B, ..., then ABBA ABBA ...
+	[[nodiscard]] size_t ArmOf(uint32_t pass) const {
+		const auto n = m_arms.size();
+		if (pass < n) return pass;
+		const auto index = pass - n;
+		const auto pos   = index % n;
+		return (index / n) % 2 == 0 ? pos : n - 1 - pos;
+	}
+
+	[[nodiscard]] bool Steady(uint32_t pass, uint32_t repeat) const {
+		return HasArms() ? pass >= m_arms.size() : (repeat <= 1 || pass != 0);
+	}
+
+	void SetRanges(const std::vector<Memory::CaptureRange>* ranges) { m_ranges = ranges; }
+
+	void BeforePass(uint32_t pass) {
+		if (HasArms()) {
+			const auto arm = ArmOf(pass);
+			if (arm != m_current_arm) {
+				std::string text = m_arms[arm] == "baseline" ? std::string() : m_arms[arm];
+				std::replace(text.begin(), text.end(), ',', '\n');
+				if (!text.empty()) text += '\n';
+				std::ofstream(m_toggle_file, std::ios::trunc) << text;
+				m_current_arm = arm;
+				// Toggles are re-read at most every 250 ms, by most users every 64th or 256th call.
+				std::this_thread::sleep_for(std::chrono::milliseconds(400));
+			}
+			std::printf("[cpu-replay] pass %u: arm %c%s\n", pass + 1, static_cast<char>('A' + arm),
+			            pass < m_arms.size() ? " (warm-up)" : "");
+		}
+		if (m_on && m_dirty) m_dirty = SoftDirty::Clear();
+	}
+
+	void AfterPass(uint32_t pass, const CpuSample& start, const std::vector<CpuSample>& flips,
+	               const CpuSample& end, double memory_ms, bool finished, bool steady) {
+		if (m_dirty) TouchWritten();
+		std::vector<const CpuSample*> points;
+		points.push_back(&start);
+		for (const auto& flip: flips) points.push_back(&flip);
+		points.push_back(&end);
+		m_pass_json = "{" + Segment(start, end) + ",\"replay_memory_wall_ms\":" + Num(memory_ms) +
+		              ",\"frames\":[";
+		const auto total = Figures(start, end);
+		std::printf("[cpu-replay] pass %u: command thread %.1f ms CPU, %.1f ms of it game work "
+		            "(without replay memory writes), %.3f G instr user, %" PRIu64
+		            " ops (%" PRIu64 " draws, %" PRIu64 " dispatches), %.2f us/op, %.0f instr/op, "
+		            "%" PRIu64 " pipelines created\n",
+		            pass + 1, total.cpu_ms, total.work_ms, static_cast<double>(total.instr) / 1e9,
+		            total.ops, total.counters[0], total.counters[1],
+		            total.ops != 0 ? total.work_ms * 1e3 / static_cast<double>(total.ops) : 0.0,
+		            total.ops != 0 ? static_cast<double>(total.instr) / static_cast<double>(total.ops) : 0.0,
+		            total.counters[5]);
+		std::printf("[cpu-replay]   phases ms:%s\n", PhaseText(total).c_str());
+		for (size_t i = 0; i + 1 < points.size(); i++) {
+			const auto part = Figures(*points[i], *points[i + 1]);
+			m_pass_json += (i != 0 ? ",{" : "{") + Segment(*points[i], *points[i + 1]) + "}";
+			std::printf("[cpu-replay]   %s %zu: %.1f ms CPU (%.1f work), %.3f G instr, %" PRIu64
+			            " ops, wall %.1f ms |%s\n",
+			            i + 1 == points.size() - 1 ? "tail " : "frame", i + 1, part.cpu_ms, part.work_ms,
+			            static_cast<double>(part.instr) / 1e9, part.ops, part.wall_ms,
+			            PhaseText(part).c_str());
+		}
+		m_pass_json += "]";
+		if (HasArms()) m_pass_json += fmt::format(",\"arm\":\"{}\"", static_cast<char>('A' + ArmOf(pass)));
+		m_pass_json += "}";
+		if (finished && steady) {
+			m_steady.push_back(total);
+			if (HasArms()) m_arm_figures[ArmOf(pass)].push_back(total);
+		}
+	}
+
+	// Per arm: the steady passes' figures, and each arm against A (difference of the means with
+	// a 95% interval from their standard errors).
+	[[nodiscard]] std::string ArmsJson() const {
+		if (!HasArms()) return "null";
+		struct Metric {
+			const char* name;
+			double (*get)(const Figure&);
+		};
+		static constexpr std::array<Metric, 4> Metrics {{
+		    {"work_cpu_ms", [](const Figure& f) { return f.work_ms; }},
+		    {"Minstr_user", [](const Figure& f) { return static_cast<double>(f.instr) / 1e6; }},
+		    {"work_us_per_op", [](const Figure& f) {
+			     return f.ops != 0 ? f.work_ms * 1e3 / static_cast<double>(f.ops) : 0.0;
+		     }},
+		    {"ops", [](const Figure& f) { return static_cast<double>(f.ops); }},
+		}};
+		const auto summary = [](const std::vector<Figure>& figures, const Metric& metric) {
+			std::vector<double> values;
+			for (const auto& f: figures) values.push_back(metric.get(f));
+			return Stats(values);
+		};
+		std::string json = "[";
+		for (size_t arm = 0; arm < m_arms.size(); arm++) {
+			json += fmt::format("{}{{\"arm\":\"{}\",\"toggles\":{},\"passes\":{}", arm != 0 ? "," : "",
+			                    static_cast<char>('A' + arm), JsonString(m_arms[arm]), m_arm_figures[arm].size());
+			for (const auto& metric: Metrics) {
+				const auto a = summary(m_arm_figures[0], metric);
+				const auto b = summary(m_arm_figures[arm], metric);
+				const auto se = [](const FrameStats& st) {
+					return st.count > 1 ? st.stdev / std::sqrt(static_cast<double>(st.count)) : 0.0;
+				};
+				const double diff = b.mean - a.mean;
+				const double ci   = 1.96 * std::sqrt(se(a) * se(a) + se(b) * se(b));
+				const double pct  = a.mean != 0.0 ? diff / a.mean * 100.0 : 0.0;
+				const double cipct = a.mean != 0.0 ? ci / a.mean * 100.0 : 0.0;
+				const double cv   = b.mean != 0.0 ? b.stdev / b.mean * 100.0 : 0.0;
+				std::printf("[cpu-replay] arm %c %-15s mean %12.3f median %12.3f cv %5.2f%%",
+				            static_cast<char>('A' + arm), metric.name, b.mean, b.median, cv);
+				if (arm != 0) {
+					std::printf("  vs A: %+8.3f (%+6.2f%% +- %5.2f%%)%s", diff, pct, cipct,
+					            std::abs(diff) > ci ? "  *" : "");
+				}
+				std::printf("\n");
+				json += fmt::format(",\"{}\":{{\"mean\":{},\"median\":{},\"stdev\":{},\"cv_pct\":{},"
+				                    "\"diff_vs_a\":{},\"diff_pct\":{},\"ci95_pct\":{}}}",
+				                    metric.name, b.mean, b.median, b.stdev, cv, diff, pct, cipct);
+			}
+			json += "}";
+		}
+		return json + "]";
+	}
+
+	[[nodiscard]] const std::string& PassJson() const { return m_pass_json; }
+
+	// Median, mean, stdev and coefficient of variation over the steady passes.
+	[[nodiscard]] std::string SteadyJson() const {
+		if (m_steady.empty()) return "null";
+		const auto field = [&](const char* name, auto get) {
+			std::vector<double> values;
+			for (const auto& pass: m_steady) values.push_back(get(pass));
+			const auto stats = Stats(values);
+			const auto cv    = stats.mean != 0.0 ? stats.stdev / stats.mean * 100.0 : 0.0;
+			std::printf("[cpu-replay] steady %-16s median %12.3f  mean %12.3f  stdev %10.3f  "
+			            "cv %5.2f%%  min %12.3f  max %12.3f\n",
+			            name, stats.median, stats.mean, stats.stdev, cv, stats.min, stats.max);
+			return fmt::format("\"{}\":{{\"median\":{},\"mean\":{},\"stdev\":{},\"cv_pct\":{},"
+			                   "\"min\":{},\"max\":{}}}",
+			                   name, stats.median, stats.mean, stats.stdev, cv, stats.min, stats.max);
+		};
+		std::string json = fmt::format("{{\"passes\":{}", m_steady.size());
+		json += "," + field("work_cpu_ms", [](const Figure& f) { return f.work_ms; });
+		json += "," + field("cpu_ms", [](const Figure& f) { return f.cpu_ms; });
+		json += "," + field("Minstr_user", [](const Figure& f) {
+			return static_cast<double>(f.instr) / 1e6;
+		});
+		json += "," + field("work_us_per_op", [](const Figure& f) {
+			return f.ops != 0 ? f.work_ms * 1e3 / static_cast<double>(f.ops) : 0.0;
+		});
+		json += "," + field("instr_per_op", [](const Figure& f) {
+			return f.ops != 0 ? static_cast<double>(f.instr) / static_cast<double>(f.ops) : 0.0;
+		});
+		json += "," + field("ops", [](const Figure& f) { return static_cast<double>(f.ops); });
+		for (int phase = 1; phase < Common::CpuPhases::PhaseCount; phase++) {
+			const auto name = std::string("ms_") + Common::CpuPhases::Name(static_cast<Common::CpuPhases::Phase>(phase));
+			json += "," + field(name.c_str(), [phase](const Figure& f) { return f.phase_ms[phase]; });
+		}
+		return json + "}";
+	}
+
+private:
+	struct Figure {
+		double                                         wall_ms = 0.0;
+		double                                         cpu_ms  = 0.0;
+		double                                         work_ms = 0.0; // cpu_ms without replay memory
+		uint64_t                                       instr   = 0;
+		uint64_t                                       ops     = 0;
+		std::array<uint64_t, CpuCounters.size()>       counters {};
+		std::array<double, Common::CpuPhases::PhaseCount>   phase_ms {};
+		std::array<uint64_t, Common::CpuPhases::PhaseCount> phase_calls {};
+	};
+
+	static std::string Num(double value) { return fmt::format("{:.3f}", value); }
+
+	static Figure Figures(const CpuSample& a, const CpuSample& b) {
+		Figure f;
+		f.wall_ms = static_cast<double>(b.wall_ns - a.wall_ns) / 1e6;
+		f.cpu_ms  = b.gpu.cpu_ms - a.gpu.cpu_ms;
+		f.instr   = b.gpu.instr_user - a.gpu.instr_user;
+		for (size_t i = 0; i < CpuCounters.size(); i++) f.counters[i] = b.counters[i] - a.counters[i];
+		f.ops = f.counters[0] + f.counters[1];
+		for (int i = 0; i < Common::CpuPhases::PhaseCount; i++) {
+			f.phase_ms[i]    = static_cast<double>(b.phases.ns[i] - a.phases.ns[i]) / 1e6;
+			f.phase_calls[i] = b.phases.calls[i] - a.phases.calls[i];
+		}
+		const auto replay_memory = f.phase_ms[static_cast<int>(Common::CpuPhases::Phase::ReplayMemory)];
+		f.work_ms = std::max(0.0, f.cpu_ms - replay_memory);
+		return f;
+	}
+
+	static std::string PhaseText(const Figure& f) {
+		std::string text;
+		for (int i = 1; i < Common::CpuPhases::PhaseCount; i++) {
+			if (f.phase_calls[i] == 0 && f.phase_ms[i] == 0.0) continue;
+			text += fmt::format(" {} {:.1f}", Common::CpuPhases::Name(static_cast<Common::CpuPhases::Phase>(i)),
+			                    f.phase_ms[i]);
+		}
+		return text;
+	}
+
+	static std::string Segment(const CpuSample& a, const CpuSample& b) {
+		const auto f    = Figures(a, b);
+		std::string json = fmt::format("\"wall_ms\":{:.3f},\"cpu_ms\":{:.3f},\"work_cpu_ms\":{:.3f},"
+		                               "\"instr_user\":{},\"ops\":{}",
+		                               f.wall_ms, f.cpu_ms, f.work_ms, f.instr, f.ops);
+		for (size_t i = 0; i < CpuCounters.size(); i++) {
+			json += fmt::format(",\"{}\":{}", CpuCounters[i].second, f.counters[i]);
+		}
+		json += ",\"phases_ms\":{";
+		for (int i = 1; i < Common::CpuPhases::PhaseCount; i++) {
+			json += fmt::format("{}\"{}\":{:.3f}", i != 1 ? "," : "",
+			                    Common::CpuPhases::Name(static_cast<Common::CpuPhases::Phase>(i)), f.phase_ms[i]);
+		}
+		json += "},\"phase_calls\":{";
+		for (int i = 1; i < Common::CpuPhases::PhaseCount; i++) {
+			json += fmt::format("{}\"{}\":{}", i != 1 ? "," : "",
+			                    Common::CpuPhases::Name(static_cast<Common::CpuPhases::Phase>(i)), f.phase_calls[i]);
+		}
+		return json + "}";
+	}
+
+	// The 1 MiB chunks with a page the pass wrote, through the guest's mapping or the backing alias.
+	void TouchWritten() {
+		if (m_ranges == nullptr) return;
+		const auto           base  = Memory::BackingAliasBase();
+		const auto           count = Memory::BackingAliasSize() / PageBytes;
+		constexpr uint64_t   Piece = 4096;
+		std::vector<uint8_t> alias(count);
+		Common::ParallelFor((count + Piece - 1) / Piece, [&](size_t piece) {
+			const auto            first = piece * Piece;
+			const auto            pages = std::min<uint64_t>(Piece, count - first);
+			std::vector<uint64_t> entries(pages);
+			if (!m_soft.Read(base + first * PageBytes, pages, entries.data())) return;
+			for (uint64_t page = 0; page < pages; page++) {
+				alias[first + page] = SoftDirty::Dirty(entries[page]) ? 1 : 0;
+			}
+		});
+		struct Work {
+			uint64_t start;
+			uint64_t size;
+		};
+		std::vector<Work> work;
+		for (const auto& range: *m_ranges) {
+			for (uint64_t offset = 0; offset < range.size; offset += ChunkBytes) {
+				work.push_back({range.start + offset, std::min(ChunkBytes, range.size - offset)});
+			}
+		}
+		std::atomic<uint64_t> touched {0};
+		Common::ParallelFor(work.size(), [&](size_t item) {
+			const auto pages = (work[item].size + PageBytes - 1) / PageBytes;
+			std::array<uint64_t, ChunkBytes / PageBytes> entries {};
+			if (!m_soft.Read(work[item].start, pages, entries.data())) return;
+			for (uint64_t page = 0; page < pages; page++) {
+				bool written = SoftDirty::Dirty(entries[page]);
+				if (!written) {
+					const auto backing = Memory::BackingOffset(work[item].start + page * PageBytes);
+					written = backing / PageBytes < alias.size() && alias[backing / PageBytes] != 0;
+				}
+				if (written) {
+					Touch(work[item].start, 1);
+					touched++;
+					return;
+				}
+			}
+		});
+		std::printf("[cpu-replay]   %" PRIu64 " written chunks marked for restore\n", touched.load());
+	}
+
+	bool                                       m_on;
+	bool                                       m_dirty = false;
+	std::vector<std::string>                   m_arms;
+	std::vector<std::vector<Figure>>           m_arm_figures;
+	std::string                                m_toggle_file;
+	size_t                                     m_current_arm = SIZE_MAX;
+	SoftDirty                                  m_soft;
+	const std::vector<Memory::CaptureRange>*   m_ranges = nullptr;
+	std::string                                m_pass_json = "null";
+	std::vector<Figure>                        m_steady;
+};
 
 bool ReadDisplay(int handle, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
 	ImageInfo info {};
@@ -1545,8 +1935,10 @@ void NoteFlip() noexcept {
 	Flips().fetch_add(1, std::memory_order_acq_rel);
 	auto& replay = Replay();
 	if (replay.replaying) {
+		const auto      now = NowNs();
 		std::lock_guard lock(replay.mutex);
-		replay.flip_times.push_back(NowNs());
+		replay.flip_times.push_back(now);
+		if (replay.cpu_only) replay.flip_samples.push_back(TakeCpuSample(now));
 	}
 }
 
@@ -1588,6 +1980,17 @@ void VideoOutCall(VideoOutCallKind kind, std::span<const int64_t> args, std::spa
 void RunReplay(const ReplayOptions& options) {
 	g_replaying.store(true, std::memory_order_release);
 	int exit_code = 0;
+	// KYTY_REPLAY_CPU_ONLY=1: the command thread's CPU work only, no GPU work (see CpuReplay).
+	const bool cpu_only = EnvNumber("KYTY_REPLAY_CPU_ONLY", 0) != 0;
+	if (cpu_only) {
+		Common::NullGpu::Enable();
+		Common::CpuPhases::Enable(EnvNumber("KYTY_CPU_PHASES", 1) != 0);
+		Replay().cpu_only = true;
+		std::printf("[replay] CPU-only: command buffers are recorded but never run on the GPU, "
+		            "readbacks keep the recorded guest memory; phases %s\n",
+		            Common::CpuPhases::Enabled() ? "on" : "off (KYTY_CPU_PHASES=0)");
+	}
+	CpuReport cpu_report(cpu_only);
 	{
 		GuardOutput() = options.output;
 		std::filesystem::create_directories(options.output);
@@ -1611,6 +2014,7 @@ void RunReplay(const ReplayOptions& options) {
 		for (const auto& range: ranges) {
 			if (!Memory::ReplayMapRange(range)) skipped++;
 		}
+		cpu_report.SetRanges(&ranges);
 		Phase()               = "load";
 		const auto load_start = NowNs();
 		auto       calls      = ReadCalls(dir / "calls.bin");
@@ -1667,6 +2071,7 @@ void RunReplay(const ReplayOptions& options) {
 			            "applied as early as the submissions allow\n");
 		}
 		std::map<int64_t, int> handles; // recorded handle -> replay handle
+		uint64_t               suspend_points = 0; // issued (all passes)
 		std::ofstream          report(options.output / "replay.json");
 		report << "{\"capture\":" << JsonString(dir.string()) << ",\"passes\":[";
 		// Frame intervals (flip to flip) and pass times of the passes after the first, which
@@ -1687,9 +2092,11 @@ void RunReplay(const ReplayOptions& options) {
 				// Captures with packet counts: nothing runs before the first memory record.
 				if (paced) gpu.SetPacketLimit(queue, pacing.packets[queue]);
 			}
+			if (cpu_only) cpu_report.BeforePass(pass);
 			{
 				std::lock_guard lock(Replay().mutex);
 				Replay().flip_times.clear();
+				Replay().flip_samples.clear();
 				Replay().replaying = true;
 			}
 			bool       started     = false;
@@ -1701,6 +2108,7 @@ void RunReplay(const ReplayOptions& options) {
 			const auto gpu_cpu_start     = GpuThreadCpuNs();
 			const auto process_cpu_start = CpuNs(true);
 			const auto pass_start        = NowNs();
+			const auto cpu_start         = TakeCpuSample(pass_start);
 			Phase()                      = "calls";
 			for (const auto& call: calls) {
 				WaitFor(call.waits, pacing, call.ordinal);
@@ -1712,7 +2120,10 @@ void RunReplay(const ReplayOptions& options) {
 						// the released REWIND into a buffer that is not there yet.
 						const auto pages        = Blob(call);
 						const auto memory_start = NowNs();
-						gpu.SendCommandSync([&] { ApplyPages(pages); });
+						gpu.SendCommandSync([&] {
+							const Common::CpuPhases::Scope phase(Common::CpuPhases::Phase::ReplayMemory);
+							ApplyPages(pages);
+						});
 						memory_ns += NowNs() - memory_start;
 						memory_records++;
 						break;
@@ -1732,7 +2143,31 @@ void RunReplay(const ReplayOptions& options) {
 					case CallKind::ReleaseRewind:
 						gpu.ReleaseRewind(reinterpret_cast<const uint32_t*>(call.args[0]));
 						break;
-					case CallKind::SuspendPoint: gpu.SuspendPoint(); break;
+					case CallKind::SuspendPoint:
+						// CPU-only replay: SuspendPoint blocks until the previous point ran; a
+						// queue in front of it may wait for GPU-written bytes.
+						if (cpu_only) {
+							StallWatch watch;
+							const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+							while (gpu.SuspendPointsDone() < suspend_points &&
+							       std::chrono::steady_clock::now() < until) {
+								if (watch.Stalled()) {
+									pacing.releases++;
+									gpu.SetWaitReleases(GuestGpu::PacingQueues);
+									watch = StallWatch();
+								}
+								std::this_thread::sleep_for(std::chrono::microseconds(50));
+							}
+							gpu.SetWaitReleases(0);
+							if (gpu.SuspendPointsDone() < suspend_points) {
+								std::printf("[replay] CPU-only: suspend point %" PRIu64 " not reached:\n%s",
+								            suspend_points, gpu.DescribeUnfinished().c_str());
+								std::fflush(stdout);
+							}
+						}
+						gpu.SuspendPoint();
+						suspend_points++;
+						break;
 					case CallKind::Start: started = true; break;
 					case CallKind::Shader: {
 						if (call.args.size() < 7) break;
@@ -1847,17 +2282,30 @@ void RunReplay(const ReplayOptions& options) {
 			const auto pass_ns        = NowNs() - pass_start;
 			const auto gpu_cpu_ns     = GpuThreadCpuNs() - gpu_cpu_start;
 			const auto process_cpu_ns = CpuNs(true) - process_cpu_start;
+			const auto            cpu_end = TakeCpuSample(NowNs());
 			std::vector<uint64_t> flips;
+			std::vector<CpuSample> flip_samples;
 			{
 				std::lock_guard lock(Replay().mutex);
 				flips              = Replay().flip_times;
+				flip_samples       = Replay().flip_samples;
 				Replay().replaying = false;
+			}
+			if (cpu_only) {
+				cpu_report.AfterPass(pass, cpu_start, flip_samples, cpu_end,
+				                     static_cast<double>(memory_ns) / 1e6, finished,
+				                     cpu_report.Steady(pass, options.repeat));
 			}
 			std::printf("[replay] pass %u: %.3f s, %" PRIu64 " submissions, %zu flips, %" PRIu64
 			            " pacing timeouts, resident %.2f GiB\n",
 			            pass + 1, static_cast<double>(pass_ns) / 1e9, submissions, flips.size(),
 			            pacing.timeouts, RssGiB());
 			std::printf("[replay]   pacing: %" PRIu64 " waits ended with the GPU parked\n", pacing.stalls);
+			if (cpu_only) {
+				std::printf("[replay]   CPU-only: %" PRIu64 " stalls answered with wait releases, %" PRIu64
+				            " WAIT_REG_MEM released in total\n",
+				            pacing.releases, gpu.ReleasedWaits());
+			}
 			std::printf("[replay]   memory: %" PRIu64 " records written in %.1f ms (replay overhead)\n",
 			            memory_records, static_cast<double>(memory_ns) / 1e6);
 			// CPU times do not depend on what else the machine runs, unlike the wall time.
@@ -1879,7 +2327,9 @@ void RunReplay(const ReplayOptions& options) {
 				// The first flip also counts the pass's set-up; only flip-to-flip intervals.
 				if (i != 0) intervals.push_back(ms);
 			}
-			report << "],\"frames\":" << StatsJson(Stats(intervals)) << "}";
+			report << "],\"frames\":" << StatsJson(Stats(intervals));
+			if (cpu_only) report << ",\"cpu\":" << cpu_report.PassJson();
+			report << "}";
 			passes_done++;
 			const bool steady = options.repeat <= 1 || pass != 0;
 			if (finished && steady) {
@@ -1899,6 +2349,10 @@ void RunReplay(const ReplayOptions& options) {
 			       << ",\"frame_ms\":" << StatsJson(frames) << ",\"pass_ms\":" << StatsJson(passes)
 			       << ",\"gpu_thread_cpu_ms\":" << StatsJson(gpu)
 			       << ",\"memory_ms\":" << StatsJson(Stats(steady_memory)) << "}";
+			if (cpu_only) {
+				report << ",\"cpu_steady\":" << cpu_report.SteadyJson();
+				report << ",\"cpu_arms\":" << cpu_report.ArmsJson();
+			}
 			std::printf(
 			    "[replay] steady (%zu of %u passes): frame %.2f ms median, p95 %.2f, stdev %.2f "
 			    "(%zu intervals); pass %.1f ms median, of it %.1f ms writing recorded memory; GPU "
@@ -1910,7 +2364,10 @@ void RunReplay(const ReplayOptions& options) {
 		std::vector<uint8_t> rgba;
 		uint32_t             width  = 0;
 		uint32_t             height = 0;
-		if (main_handle >= 0 && ReadDisplay(main_handle, rgba, width, height)) {
+		if (cpu_only) {
+			// Nothing was rendered.
+			std::printf("[replay] CPU-only: no display image\n");
+		} else if (main_handle >= 0 && ReadDisplay(main_handle, rgba, width, height)) {
 			WriteImage(options.output, "frame", rgba, width, height);
 			std::printf("[replay] display %ux%u written to %s (hash %016" PRIx64 ")\n", width,
 			            height, (options.output / "frame.png").string().c_str(),

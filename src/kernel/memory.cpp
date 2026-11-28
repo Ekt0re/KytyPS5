@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 #include "kernel/vulkanGuestBacking.h"
 
+#include "common/cpuReplay.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/memAccount.h"
@@ -1039,6 +1040,11 @@ uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 }
 
 void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
+	// CPU-only replay: these are the GPU's results (readbacks), which it never computed; guest
+	// memory keeps the bytes the capture recorded.
+	if (Common::NullGpu::Enabled()) {
+		return;
+	}
 	if (!TryWriteBacking(vaddr, data, size)) {
 		EXIT("Memory: required direct-backing write failed, addr=0x%016" PRIx64
 		     " size=0x%016" PRIx64 "\n",

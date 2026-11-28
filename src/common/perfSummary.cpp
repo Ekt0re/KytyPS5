@@ -578,6 +578,20 @@ void RegisterRecorderThread() {
 #endif
 }
 
+GpuThreadSample ReadGpuThread() noexcept {
+	GpuThreadSample sample;
+#if defined(__linux__)
+	if (g_gpu_registered.load(std::memory_order_acquire)) {
+		sample.valid        = true;
+		sample.instructions = g_fd_user >= 0;
+		sample.cpu_ms       = ClockMs(g_gpu_clock) - g_gpu_cpu_base;
+		sample.instr_user   = ReadCounter(g_fd_user);
+		sample.instr_kernel = ReadCounter(g_fd_kernel);
+	}
+#endif
+	return sample;
+}
+
 void RegisterGpuThread() {
 	if (!Detail::g_enabled.load(std::memory_order_relaxed) ||
 	    g_gpu_registered.load(std::memory_order_acquire)) {

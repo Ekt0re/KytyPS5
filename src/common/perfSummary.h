@@ -321,6 +321,23 @@ void Start();
 // the per-frame cost the summary reports.
 void RegisterGpuThread();
 
+// A counter's total since the start (any thread).
+[[nodiscard]] inline uint64_t Value(Counter counter) noexcept {
+	return Detail::g_counters[static_cast<int>(counter)].load(std::memory_order_relaxed);
+}
+
+// The GPU command thread's CPU time and retired instructions since RegisterGpuThread, from any
+// thread (the frame replay's per-pass and per-frame figures). `valid` is false before the thread
+// registered or on hosts without these interfaces; instruction fields are 0 without counters.
+struct GpuThreadSample {
+	bool     valid        = false;
+	bool     instructions = false;
+	double   cpu_ms       = 0.0;
+	uint64_t instr_user   = 0;
+	uint64_t instr_kernel = 0;
+};
+[[nodiscard]] GpuThreadSample ReadGpuThread() noexcept;
+
 // Called once on the recording thread (KYTY_RECORDER=1): its CPU time is reported as rec_cpu_ms.
 void RegisterRecorderThread();
 

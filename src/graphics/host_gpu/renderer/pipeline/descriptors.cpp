@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+
+#include "common/cpuReplay.h"
 #include "graphics/host_gpu/renderer/pipeline/srtGpuForward.h"
 
 #include "graphics/host_gpu/renderer/bdaGuard.h"
@@ -761,6 +763,7 @@ void RenderExecutor::ResetBindings() {
 
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Descriptors);
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(!runtime);
 	const auto& program  = runtime.module->info;
@@ -1076,6 +1079,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 
 void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
                                              DrawTargets&                       targets) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Descriptors);
 	bool uses_dma            = false;
 	bool uses_device_address = false;
 	bool uses_image_heap     = false;
@@ -1144,6 +1148,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     vk::PipelineBindPoint              pipeline_bind_point,
                                     const PipelineCache::Pipeline&     pipeline,
                                     std::span<PreparedBindings* const> prepared_bindings) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Descriptors);
 	KYTY_PROFILER_FUNCTION();
 	const auto                     entry_buffer           = buffer.StateHandle();
 	size_t                         image_descriptor_count = 0;

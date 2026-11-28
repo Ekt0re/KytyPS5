@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
+
+#include "common/cpuReplay.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
 
@@ -830,6 +832,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 }
 
 void ImageHeap::Rebind(RenderExecutor& executor) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Heap);
 	KYTY_PROFILER_FUNCTION();
 	namespace Perf = Common::PerfSummary;
 	Perf::Add(Perf::Counter::HeapRebinds);

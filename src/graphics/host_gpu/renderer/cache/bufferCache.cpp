@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+
+#include "common/cpuReplay.h"
 #include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 
 #include "graphics/host_gpu/renderer/bdaGuard.h"
@@ -930,6 +932,7 @@ void BufferCache::InvalidateWriteWindow(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Readback);
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
@@ -2077,6 +2080,7 @@ void BufferCache::MarkChunkRead(uint64_t vaddr, uint64_t tick) {
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
+	const Common::CpuPhases::Scope cpu_phase(Common::CpuPhases::Phase::Buffer);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::BufferLookups);
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 

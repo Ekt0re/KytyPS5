@@ -8,6 +8,7 @@
 #include "common/debugCounters.h"
 #include "common/faultReport.h"
 #include "common/logging/log.h"
+#include "common/cpuReplay.h"
 #include "common/perfSummary.h"
 #include "common/profiler.h"
 #include "common/runtimeToggles.h"
@@ -363,9 +364,28 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	NoteGuestSync();
 	const T value = *addr;
 	if (!TestWaitRegMemValue(value, ref, mask, func)) {
+		if (Common::NullGpu::Enabled() && g_gpu_state != nullptr) {
+			const auto queue_id = m_interrupt_event_id == 0
+			                          ? 0u
+			                          : 1u + static_cast<uint32_t>(m_interrupt_event_id) - GuestGpu::ComputeQueueBase;
+			if (g_gpu_state->TakeWaitRelease(queue_id)) return;
+		}
 		NoteWaitPoll(addr, sizeof(T) == sizeof(uint64_t), func, ref, mask, value);
 		SuspendPm4();
 	}
+}
+
+bool GuestGpu::TakeWaitRelease(uint32_t queue_id) noexcept {
+	if (!m_counting || m_packets[queue_id].load(std::memory_order_relaxed) >=
+	                       m_packet_limit[queue_id].load(std::memory_order_acquire)) {
+		return false;
+	}
+	auto tokens = m_wait_releases.load(std::memory_order_acquire);
+	while (tokens != 0 && !m_wait_releases.compare_exchange_weak(tokens, tokens - 1, std::memory_order_acq_rel)) {
+	}
+	if (tokens == 0) return false;
+	m_released_waits.fetch_add(1, std::memory_order_acq_rel);
+	return true;
 }
 
 uint32_t CommandProcessor::DiagnosticsSlot() const {
@@ -608,6 +628,10 @@ void GuestGpu::ThreadRun(void* data) {
 	Common::FaultReport::RegisterThreadStack();
 	Common::PerfSummary::RegisterGpuThread();
 	Common::GuestFaultPcs::t_gpu_thread = true;
+	Common::CpuPhases::RegisterThread();
+	if (const char* phases = std::getenv("KYTY_CPU_PHASES"); phases != nullptr && phases[0] == '1') {
+		Common::CpuPhases::Enable(true);
+	}
 	g_gpu_state = gpu;
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
@@ -677,6 +701,7 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
+				const Common::CpuPhases::Scope phase(Common::CpuPhases::Phase::Other);
 				command();
 			}
 
@@ -694,6 +719,7 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
+			const Common::CpuPhases::Scope phase(Common::CpuPhases::Phase::Other);
 			return gpu->Process(submission);
 		}();
 		if (WaitDiag::Enabled() && submission.type == SubmissionType::Commands) {
@@ -752,6 +778,7 @@ bool GuestGpu::Process(Submission& submission) {
 			cp.Reset();
 			// Like completion labels, the point has executed once the CP has submitted every
 			// packet before it, without waiting for the host GPU.
+			m_suspend_points_done.fetch_add(1, std::memory_order_acq_rel);
 			m_suspend_point_ready.release();
 			break;
 	}
