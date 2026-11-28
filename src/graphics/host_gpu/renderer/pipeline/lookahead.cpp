@@ -169,6 +169,11 @@ void Lookahead::BeginSubmission(uint64_t serial) {
 }
 
 void Lookahead::Executing(uint64_t serial) {
+	if (serial == 0) {
+		// A submission fed by the parse thread: its jobs are paced by the feed.
+		if (m_position.exchange(0, std::memory_order_relaxed) != 0) m_queue_ready.notify_all();
+		return;
+	}
 	{
 		std::scoped_lock lock(m_queue_mutex);
 		const auto found = std::ranges::lower_bound(
