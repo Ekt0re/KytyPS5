@@ -1445,6 +1445,56 @@ private:
 	std::chrono::steady_clock::time_point m_since {};
 };
 
+// CPU-only replay watchdog: no packet, submission or suspend point has moved for 2 s although the
+// replay waits for one. Every queue may then run past its recorded packet count and every pending
+// wait is released, until something moves; HoldQueues puts the limits back afterwards.
+class CpuWatchdog {
+public:
+	bool Fire() {
+		auto&    gpu      = Gpu();
+		uint64_t progress = gpu.SuspendPointsDone() + gpu.ReleasedWaits();
+		for (uint32_t queue = 0; queue < GuestGpu::PacingQueues; queue++) {
+			progress += gpu.ExecutedPackets(queue) + gpu.CompletedSubmissions(queue);
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (progress != m_progress) {
+			m_progress = progress;
+			m_since    = now;
+			return false;
+		}
+		if (now - m_since < std::chrono::seconds(2)) return false;
+		m_since = now;
+		if (Fired()++ < 10) {
+			std::printf("[replay] CPU-only watchdog: nothing moved for 2 s, releasing every queue:\n%s",
+			            gpu.DescribeUnfinished().c_str());
+			std::fflush(stdout);
+		}
+		for (uint32_t queue = 0; queue < GuestGpu::PacingQueues; queue++) gpu.SetPacketLimit(queue, UINT64_MAX);
+		gpu.SetWaitReleases(GuestGpu::PacingQueues);
+		m_released = true;
+		return true;
+	}
+	[[nodiscard]] bool Released() const { return m_released; }
+	static uint64_t& Fired() {
+		static uint64_t fired = 0;
+		return fired;
+	}
+
+private:
+	uint64_t                              m_progress = UINT64_MAX;
+	std::chrono::steady_clock::time_point m_since    = std::chrono::steady_clock::now();
+	bool                                  m_released = false;
+};
+
+// The queues stop where they stand (after the watchdog lifted their limits).
+void HoldQueues(const Pacing& pacing) {
+	auto& gpu = Gpu();
+	if (!pacing.paced) return;
+	for (uint32_t queue = 0; queue < GuestGpu::PacingQueues; queue++) {
+		gpu.SetPacketLimit(queue, std::max(gpu.ExecutedPackets(queue), pacing.packets[queue]));
+	}
+}
+
 // Before a call: the GPU is as far as it was when the guest made it. A wait the GPU cannot meet
 // (it stands at a REWIND or a wait the call itself releases) ends once the GPU is parked.
 void WaitFor(const std::vector<Wait>& waits, Pacing& pacing, uint64_t ordinal) {
@@ -1457,8 +1507,9 @@ void WaitFor(const std::vector<Wait>& waits, Pacing& pacing, uint64_t ordinal) {
 	}
 	const auto limit    = std::chrono::milliseconds(EnvNumber("KYTY_REPLAY_WAIT_MS", 20000));
 	const auto deadline = std::chrono::steady_clock::now() + limit;
-	StallWatch watch;
-	uint32_t   releases = 0;
+	StallWatch  watch;
+	CpuWatchdog watchdog;
+	uint32_t    releases = 0;
 	struct ClearReleases {
 		~ClearReleases() { Gpu().SetWaitReleases(0); }
 	} clear_releases;
@@ -1496,6 +1547,7 @@ void WaitFor(const std::vector<Wait>& waits, Pacing& pacing, uint64_t ordinal) {
 				}
 				return;
 			}
+			if (Common::NullGpu::Enabled() && watchdog.Fire()) continue;
 			if (std::chrono::steady_clock::now() > deadline) {
 				if (pacing.timeouts++ < 5 && std::getenv("KYTY_REPLAY_DEBUG") != nullptr) {
 					std::string text;
@@ -1513,6 +1565,7 @@ void WaitFor(const std::vector<Wait>& waits, Pacing& pacing, uint64_t ordinal) {
 			std::this_thread::sleep_for(std::chrono::microseconds(50));
 		}
 	}
+	if (watchdog.Released()) HoldQueues(pacing);
 }
 
 // The GPU has run everything it was given, or stands where only a further call could release it.
@@ -1520,8 +1573,9 @@ bool WaitForGpu() {
 	auto&      gpu      = Gpu();
 	const auto deadline = std::chrono::steady_clock::now() +
 	                      std::chrono::milliseconds(EnvNumber("KYTY_REPLAY_WAIT_MS", 20000));
-	StallWatch watch;
-	uint32_t   releases = 0;
+	StallWatch  watch;
+	CpuWatchdog watchdog;
+	uint32_t    releases = 0;
 	for (;;) {
 		bool idle = true;
 		for (uint32_t queue = 0; queue < GuestGpu::PacingQueues; queue++) {
@@ -1543,6 +1597,7 @@ bool WaitForGpu() {
 			gpu.SetWaitReleases(0);
 			return false;
 		}
+		if (Common::NullGpu::Enabled() && watchdog.Fire()) continue;
 		if (std::chrono::steady_clock::now() > deadline) {
 			gpu.SetWaitReleases(0);
 			return false;
@@ -2163,10 +2218,12 @@ void RunReplay(const ReplayOptions& options) {
 						// CPU-only replay: SuspendPoint blocks until the previous point ran; a
 						// queue in front of it may wait for GPU-written bytes.
 						if (cpu_only) {
-							StallWatch watch;
-							const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+							StallWatch  watch;
+							CpuWatchdog watchdog;
+							const auto  until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
 							while (gpu.SuspendPointsDone() < suspend_points &&
 							       std::chrono::steady_clock::now() < until) {
+								watchdog.Fire();
 								if (watch.Stalled()) {
 									// The recorded counts lag behind a suspend point: the graphics
 									// queue may run to it (and stops right after it below).
@@ -2178,7 +2235,11 @@ void RunReplay(const ReplayOptions& options) {
 								std::this_thread::sleep_for(std::chrono::microseconds(50));
 							}
 							gpu.SetWaitReleases(0);
-							if (paced) gpu.SetPacketLimit(0, std::max(gpu.ExecutedPackets(0), pacing.packets[0]));
+							if (watchdog.Released()) {
+								HoldQueues(pacing);
+							} else if (paced) {
+								gpu.SetPacketLimit(0, std::max(gpu.ExecutedPackets(0), pacing.packets[0]));
+							}
 							if (gpu.SuspendPointsDone() < suspend_points) {
 								std::printf("[replay] CPU-only: suspend point %" PRIu64 " not reached:\n%s",
 								            suspend_points, gpu.DescribeUnfinished().c_str());
@@ -2323,8 +2384,8 @@ void RunReplay(const ReplayOptions& options) {
 			std::printf("[replay]   pacing: %" PRIu64 " waits ended with the GPU parked\n", pacing.stalls);
 			if (cpu_only) {
 				std::printf("[replay]   CPU-only: %" PRIu64 " stalls answered with wait releases, %" PRIu64
-				            " WAIT_REG_MEM released in total\n",
-				            pacing.releases, gpu.ReleasedWaits());
+				            " WAIT_REG_MEM released in total, watchdog fired %" PRIu64 " times in total\n",
+				            pacing.releases, gpu.ReleasedWaits(), CpuWatchdog::Fired());
 			}
 			std::printf("[replay]   memory: %" PRIu64 " records written in %.1f ms (replay overhead)\n",
 			            memory_records, static_cast<double>(memory_ns) / 1e6);

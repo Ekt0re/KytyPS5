@@ -588,11 +588,16 @@ std::string GuestGpu::DescribeUnfinished() {
 	std::string text;
 	SendCommandSync([&] {
 		Common::LockGuard lock(m_queue_mutex);
+		text += fmt::format("gpu: {} submissions queued, {} suspend points done, counting {}, epoch {}\n",
+		                    m_submission_count, m_suspend_points_done.load(), m_counting, m_epoch.load());
 		for (uint32_t queue = 0; queue < QueueCount; queue++) {
 			if (m_queues[queue].empty()) continue;
 			const auto& front    = m_queues[queue].front();
 			const auto* position = front.execution.Position();
-			text += fmt::format("queue {} ({} waiting): ", queue, m_queues[queue].size());
+			text += fmt::format("queue {} ({} waiting{}, packets {}, limit {}): ", queue, m_queues[queue].size(),
+			                    front.blocked ? ", blocked" : "", m_packets[queue].load(),
+			                    m_packet_limit[queue].load() == UINT64_MAX ? int64_t {-1}
+			                                                                : static_cast<int64_t>(m_packet_limit[queue].load()));
 			if (front.type != SubmissionType::Commands) {
 				text += front.type == SubmissionType::SuspendPoint ? "suspend point\n" : "flip\n";
 			} else if (position == nullptr) {

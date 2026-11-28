@@ -1,3 +1,4 @@
+#include "common/cpuReplay.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -1047,6 +1048,12 @@ void Presenter::Impl::Present() {
 	using Common::DebugCounters::Counter;
 	using Common::DebugCounters::ScopedTimer;
 	ScopedTimer present_time(Counter::PresentNs);
+	// CPU-only frame replay: nothing was rendered and the window is never shown; no image is
+	// acquired, recorded or presented.
+	if (Common::NullGpu::Enabled()) {
+		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 
 	const auto overlay_visual = GetSystemOverlayVisualState();
 	// Keep black/blank flips in the current color space; only real main-bus frames switch it.
