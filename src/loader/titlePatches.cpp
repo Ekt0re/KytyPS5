@@ -52,6 +52,22 @@ const std::vector<TitlePatch>& Patches() {
 	     true,
 	     "async compute off (global 0xE7BBB11 = 0): every pass on the graphics queue",
 	     {{0x8543a19, {0xb0, 0x01, 0x31, 0xc9}, {0xb0, 0x00, 0x31, 0xc9}}}},
+	    // GPU-written sync words get pages of their own (KUNAMAP round 3): device init allocates
+	    // the timeline label arrays (*0xE3BF118: 0x200 bytes, *0xE3BF120: 0x180) and the fence
+	    // words (*0xE3BEF00: 0x1000 bytes) with 128-byte alignment from the GPU-visible allocator,
+	    // so small GPU-written buffers (Autofocus CS_ComputeLensParameters' output) shared their
+	    // 4 KiB tracker page and every CPU poll of a label copied that page back. Size and
+	    // alignment become 0x1000: same contents, no false sharing.
+	    {"PAGE_ISOLATE",
+	     "PPSA38500",
+	     "01.002.001",
+	     false,
+	     "label arrays and fence words on 4 KiB pages of their own",
+	     {{0x8519fde, {0xbe, 0x80, 0x00, 0x00, 0x00}, {0xbe, 0x00, 0x10, 0x00, 0x00}},
+	      {0x851a0cd, {0xbe, 0x00, 0x02, 0x00, 0x00}, {0xbe, 0x00, 0x10, 0x00, 0x00}},
+	      {0x851a0d2, {0xba, 0x80, 0x00, 0x00, 0x00}, {0xba, 0x00, 0x10, 0x00, 0x00}},
+	      {0x851a134, {0xbe, 0x80, 0x01, 0x00, 0x00}, {0xbe, 0x00, 0x10, 0x00, 0x00}},
+	      {0x851a139, {0xba, 0x80, 0x00, 0x00, 0x00}, {0xba, 0x00, 0x10, 0x00, 0x00}}}},
 	};
 	return patches;
 }
@@ -216,6 +232,32 @@ void VerifyLabelLoad(uint64_t fault_vaddr) {
 	}
 }
 
+namespace {
+
+// Logs where the label arrays and fence words landed (PAGE_ISOLATE checks), once they exist.
+void LogSyncWordPages(const Program& program) {
+	const uint64_t base = program.base_vaddr;
+	std::thread([base] {
+		for (int i = 0; i < 600; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(500));
+			uint64_t labels = 0, labels2 = 0, fences = 0;
+			std::memcpy(&labels, reinterpret_cast<const void*>(base + 0xE3BF118), 8);
+			std::memcpy(&labels2, reinterpret_cast<const void*>(base + 0xE3BF120), 8);
+			std::memcpy(&fences, reinterpret_cast<const void*>(base + 0xE3BEF00), 8);
+			if (labels != 0 && labels2 != 0 && fences != 0) {
+				std::printf("GTA VI sync words: labels 0x%" PRIx64 " (+0x200) labels2 0x%" PRIx64
+				            " (+0x180) fences 0x%" PRIx64 " (+0x1000); 4 KiB aligned: %d %d %d\n",
+				            labels, labels2, fences, (labels & 0xfffu) == 0, (labels2 & 0xfffu) == 0,
+				            (fences & 0xfffu) == 0);
+				std::fflush(stdout);
+				return;
+			}
+		}
+	}).detach();
+}
+
+} // namespace
+
 void Apply(Program* main_program) {
 	if (main_program == nullptr || main_program->base_vaddr == 0) {
 		return;
@@ -261,6 +303,7 @@ void Apply(Program* main_program) {
 	}
 	if (title_id == "PPSA38500" && app_ver == "01.002.001") {
 		SetupLabelLoads(*main_program);
+		LogSyncWordPages(*main_program);
 	}
 	std::fflush(stdout);
 }
