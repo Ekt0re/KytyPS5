@@ -106,6 +106,8 @@ private:
 	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
 
+	// Declared before the command-issuing members so it is constructed first and outlives them.
+	std::unique_ptr<GuestGpu> m_gpu = nullptr;
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;
 	RenderExecutor            m_render_executor;
@@ -125,7 +127,6 @@ private:
 	// m_mapping_changes[generation % size] is the range whose change started `generation`, for
 	// the last `size` generations. Guarded by m_mapped_ranges_mutex.
 	std::array<std::pair<uint64_t, uint64_t>, 64> m_mapping_changes {};
-	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;
 
