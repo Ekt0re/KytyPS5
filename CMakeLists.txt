@@ -581,6 +581,7 @@ target_include_directories(shader_store_tests PRIVATE ${inc_headers})
 add_executable(readback_batch_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ReadbackBatchTests.cpp"
 )
+target_link_libraries(readback_batch_tests common)
 target_include_directories(readback_batch_tests PRIVATE ${inc_headers})
 
 add_executable(readback_wait_tests EXCLUDE_FROM_ALL

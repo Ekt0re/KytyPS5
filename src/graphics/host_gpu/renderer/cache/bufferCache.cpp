@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
+#include "graphics/host_gpu/renderer/cache/readbackPiggyback.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -68,21 +69,6 @@ private:
 	uint64_t       m_content_generation;
 	std::shared_ptr<ShaderRecompiler::IR::MemoryChangeStamp> m_memory;
 };
-
-template <class Visit>
-void ForEachUnclaimed(const RangeSet& claimed, uint64_t address, uint64_t size, Visit&& visit) {
-	const uint64_t end    = address + size;
-	uint64_t       cursor = address;
-	claimed.ForEachInRange(address, size, [&](uint64_t begin, uint64_t last) {
-		if (begin > cursor) {
-			visit(cursor, begin - cursor);
-		}
-		cursor = last;
-	});
-	if (cursor < end) {
-		visit(cursor, end - cursor);
-	}
-}
 
 std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandScheduler& scheduler,
                                         StreamBuffer& staging, uint64_t size, uint64_t alignment,
@@ -1007,66 +993,48 @@ void BufferCache::NoteRecentWrite(uint64_t address, uint64_t size) {
 size_t BufferCache::CollectPiggybackDownloads(std::vector<DownloadPart>& parts,
                                               std::vector<ReadbackBatch::Range>& windows,
                                               uint64_t& total_size) {
-	size_t      extra  = 0;
-	uint64_t    budget  = MaxHotReadbackBytes;
-	const auto  tick   = m_scheduler.CurrentTick();
-	RangeSet    claimed;
-	for (const auto& window: windows) {
-		claimed.Add(window.begin, window.Size());
-	}
-	std::vector<const Buffer*> seen;
-	seen.reserve(parts.size());
-	for (const auto& part: parts) {
-		seen.push_back(part.buffer);
-	}
-	const auto collect = [&](uint64_t address, uint64_t size, bool avoid_buffer) {
-		if (budget == 0) {
-			return;
+	struct Ops final : ReadbackPiggyback::Ops {
+		BufferCache&               cache;
+		std::vector<DownloadPart>& parts;
+		std::vector<const Buffer*> seen;
+
+		Ops(BufferCache& cache, std::vector<DownloadPart>& parts): cache(cache), parts(parts) {
+			seen.reserve(parts.size());
+			for (const auto& part: parts) {
+				seen.push_back(part.buffer);
+			}
 		}
-		const auto id = FindHotBuffer(address, size);
-		if (!id) {
-			return;
+
+		[[nodiscard]] uint64_t Estimate(uint64_t address, uint64_t size) const override {
+			return cache.EstimateDownloadBytes(address, size);
 		}
-		auto& buffer = m_slot_buffers[id];
-		if ((avoid_buffer && std::ranges::find(seen, &buffer) != seen.end()) ||
-		    !CanPiggyback(address, size)) {
-			return;
+		[[nodiscard]] bool Accept(uint64_t address, uint64_t size, bool avoid_buffer) const override {
+			const auto id = cache.FindHotBuffer(address, size);
+			if (!id) return false;
+			if (avoid_buffer && std::ranges::find(seen, &cache.GetBuffer(id)) != seen.end()) {
+				return false;
+			}
+			return cache.CanPiggyback(address, size);
 		}
-		const auto estimate = EstimateDownloadBytes(address, size);
-		if (estimate == 0 || estimate > budget) {
-			return;
-		}
-		const auto before = total_size;
-		if (CollectDownload(buffer, address, size, parts, total_size)) {
-			windows.push_back({address, address + size});
-			budget -= total_size - before;
+		bool Download(uint64_t address, uint64_t size, bool avoid_buffer,
+		              uint64_t& total) override {
+			const auto id = cache.FindHotBuffer(address, size);
+			auto&      buffer = cache.GetBuffer(id);
+			if (!cache.CollectDownload(buffer, address, size, parts, total)) return false;
 			if (avoid_buffer) seen.push_back(&buffer);
-			extra++;
+			return true;
 		}
 	};
-	m_hot_readbacks.ForEachHot(tick, [&](uint64_t address, uint64_t size) {
-		collect(address, size, true);
-	});
-	if (budget == 0) {
-		return extra;
-	}
-	auto& master = m_scheduler.GetMasterSemaphore();
-	master.Refresh();
-	const auto known_tick = master.KnownGpuTick();
-	if (known_tick == 0) {
-		return extra;
-	}
-	m_recent_writes.ForEachNewest(known_tick, [&](uint64_t address, uint64_t size, bool finished) {
-		if (finished && budget != 0) {
-			ForEachUnclaimed(claimed, address, size,
-			                 [&](uint64_t piece, uint64_t piece_size) {
-				                 collect(piece, piece_size, false);
-			                 });
-		}
-		claimed.Add(address, size);
-		return budget != 0;
-	});
-	return extra;
+	Ops ops {*this, parts};
+	const auto tick = m_scheduler.CurrentTick();
+	return ReadbackPiggyback::Collect(
+	    ops, m_hot_readbacks, m_recent_writes, tick,
+	    [this] {
+		    auto& master = m_scheduler.GetMasterSemaphore();
+		    master.Refresh();
+		    return master.KnownGpuTick();
+	    },
+	    windows, total_size, MaxHotReadbackBytes);
 }
 
 bool BufferCache::DownloadWindowBatch(BufferId first_id, uint64_t vaddr, uint64_t size,
