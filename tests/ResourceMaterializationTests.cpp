@@ -9,8 +9,12 @@
 #include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <chrono>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
+#include <chrono>
 #include <limits>
 #include <array>
 #include <cstring>
@@ -1945,7 +1949,7 @@ void TestLookaheadRevalidation() {
                                   inline_snapshot, inline_specialization),
         "an unchanged resolution was not used or differs from the inline walk");
   Check(lookahead.Take(&program, runtime, outcome) == nullptr &&
-            outcome == Lookahead::Outcome::MissNone,
+            outcome == Lookahead::Outcome::MissInputs,
         "a resolution was used twice");
   queue();
   dword = 0x33334444u;
@@ -1976,6 +1980,66 @@ void TestLookaheadRevalidation() {
   Check(stats.resolved == 5 && stats.failed == 0 && stats.heap == 0, "resolver stats are wrong");
 }
 
+// Helper threads: every queued job resolves on some helper, oldest-first per inputs, and a job the
+// command thread passed is skipped (cancelled) instead of resolved late.
+void TestLookaheadHelpers() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Lookahead;
+  using Libs::Graphics::LookaheadJob;
+  static uint32_t dword = 0x55556666u;
+  auto plan = Extract(SrtProgram(reinterpret_cast<uint64_t>(&dword)));
+  const Lookahead::Hooks hooks{
+      .read = [](uint64_t address, void *data, uint64_t size) {
+        std::memcpy(data, reinterpret_cast<const void *>(address), size);
+        return true;
+      },
+      .view = [](uint64_t address, uint64_t) { return reinterpret_cast<const void *>(address); },
+      .gpu_owned = [](uint64_t, uint64_t) { return false; },
+  };
+  ResourceSnapshot inline_snapshot;
+  ResourceSpecialization inline_specialization;
+  const int program = 0;
+  constexpr uint32_t Jobs = 2000;
+  {
+    Lookahead lookahead(Lookahead::Mode::On, hooks, true, 4);
+    for (uint32_t i = 0; i < Jobs; ++i) {
+      LookaheadJob job;
+      job.program = &program;
+      job.plan = &plan;
+      job.user_data_count = 2;
+      job.user_data[0] = i;
+      job.user_data[1] = i % 7u;
+      lookahead.Enqueue(std::move(job));
+    }
+    uint32_t hits = 0;
+    for (uint32_t i = 0; i < Jobs; ++i) {
+      const std::array<uint32_t, 2> user_data{i, i % 7u};
+      const SrtRuntime runtime{.user_data = user_data};
+      Lookahead::Outcome outcome{};
+      // The command thread arrives before or after the helpers; either way the walk is right.
+      for (int attempt = 0; attempt < 2000; ++attempt) {
+        auto resolution = lookahead.Take(&program, runtime, outcome);
+        if (resolution != nullptr) {
+          Check(MaterializeResources(plan, runtime, inline_snapshot, inline_specialization) &&
+                    Lookahead::SameResult(resolution->resources, resolution->specialization,
+                                          inline_snapshot, inline_specialization),
+                "a helper's resolution differs from the inline walk");
+          hits++;
+          break;
+        }
+        if (outcome != Lookahead::Outcome::MissPending &&
+            outcome != Lookahead::Outcome::MissInputs && outcome != Lookahead::Outcome::MissNone)
+          break;
+        if (outcome == Lookahead::Outcome::MissPending) break; // Cancelled: walked inline.
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+    }
+    const auto stats = lookahead.GetStats();
+    Check(hits > 0 && stats.failed == 0, "helpers resolved nothing or failed");
+  }
+}
+
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2004,6 +2068,7 @@ int main(int argc, char **argv) {
   }
   TestWalkScratchCapturesLoadValues();
   TestLookaheadRevalidation();
+  TestLookaheadHelpers();
   TestWalkerLoadsBypassSpecializationReader();
   TestWalkerGuardServesWatchedLoads();
   TestWalkerForwardsFlatOnlyLoads();

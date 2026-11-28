@@ -48,6 +48,7 @@ namespace Libs::Graphics {
 struct GraphicContext;
 struct ShaderParams;
 class CommandBuffer;
+class HeapRows;
 
 namespace ShaderRecompiler {
 struct CompileOptions;
@@ -331,7 +332,7 @@ public:
 	              const std::filesystem::path& shader_store = {},
 	              ShaderRecompiler::IR::MemoryChangeSource* memory_changes = nullptr);
 	~PipelineCache();
-	void SetHeapRows(ShaderRecompiler::IR::HeapRowSource* rows) { m_heap_rows = rows; }
+	void SetHeapRows(HeapRows* rows);
 	KYTY_CLASS_NO_COPY(PipelineCache);
 	// Finishes the queued writes and stops the store thread, then writes the driver cache if it
 	// changed.
@@ -444,6 +445,14 @@ public:
 	// are DISPATCH_DIRECT's dimensions, or null for an indirect dispatch at `indirect_args`.
 	void LookaheadCompute(const HW::CsStageRegisters& regs, uint32_t dispatch_initiator,
 	                      bool async_compute, const uint32_t* groups, uint64_t indirect_args);
+	// KYTY_LOOKAHEAD: a submission's serial before its scan (guest thread), and when the command
+	// thread starts executing it: helpers stay a window of jobs ahead of execution.
+	void LookaheadBeginSubmission(uint64_t serial) {
+		if (m_lookahead != nullptr) m_lookahead->BeginSubmission(serial);
+	}
+	void LookaheadExecuting(uint64_t serial) {
+		if (m_lookahead != nullptr) m_lookahead->Executing(serial);
+	}
 	[[nodiscard]] bool LookaheadActive() const {
 		return m_lookahead != nullptr && m_lookahead->Active();
 	}

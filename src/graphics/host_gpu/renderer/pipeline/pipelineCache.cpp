@@ -2,6 +2,7 @@
 #include "common/perfSummary.h"
 #include "common/shaderCompileStatus.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/cache/heapRows.h"
 #include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 #include "graphics/host_gpu/renderer/pipeline/srtGpuForward.h"
 #include "graphics/host_gpu/renderer/pipeline/materializationMemo.h"
@@ -477,6 +478,24 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 }
 
 
+// KYTY_LOOKAHEAD: the command thread's image-heap acquisitions of programs walked ahead, for the
+// walks ahead of the same requests (Lookahead::NoteHeapView).
+class NotingImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
+public:
+	NotingImageHeap(ShaderRecompiler::IR::ImageHeapSource* inner, Lookahead* lookahead):
+	    m_inner(inner), m_lookahead(lookahead) {}
+	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,
+	             ShaderRecompiler::IR::ImageHeapView&          view) override {
+		if (!m_inner->Acquire(request, view)) return false;
+		m_lookahead->NoteHeapView(request, view);
+		return true;
+	}
+
+private:
+	ShaderRecompiler::IR::ImageHeapSource* m_inner;
+	Lookahead*                             m_lookahead;
+};
+
 bool PipelineCache::Program::Materialize(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                          ShaderRecompiler::IR::MemoryChangeSource* memory_changes,
                                          Lookahead* lookahead) {
@@ -591,7 +610,11 @@ bool PipelineCache::Program::Materialize(const ShaderRecompiler::IR::SrtRuntime&
 		SrtReadStats::NoteWalkValues(resources.flattened_srt);
 		return done;
 	}
-	if (lookahead == nullptr || !this->lookahead || !lookahead->Active()) {
+	if (lookahead == nullptr || !lookahead->Active()) {
+		return MaterializeHere(runtime, memory_changes);
+	}
+	if (!this->lookahead) {
+		Add(Counter::LaUnpublished);
 		return MaterializeHere(runtime, memory_changes);
 	}
 	Add(Counter::LaLookups);
@@ -607,11 +630,18 @@ bool PipelineCache::Program::Materialize(const ShaderRecompiler::IR::SrtRuntime&
 		case Lookahead::Outcome::MissChanged: Add(Counter::LaMissChanged); break;
 		case Lookahead::Outcome::MissGpu: Add(Counter::LaMissGpu); break;
 		case Lookahead::Outcome::MissUnread: Add(Counter::LaMissUnread); break;
+		case Lookahead::Outcome::MissHeap: Add(Counter::LaMissHeap); break;
+		case Lookahead::Outcome::MissPending: Add(Counter::LaMissPending); break;
+		case Lookahead::Outcome::MissInputs: Add(Counter::LaMissInputs); break;
 	}
 	if (resolution == nullptr) {
-		return MaterializeHere(runtime, memory_changes);
+		if (runtime.image_heap == nullptr) return MaterializeHere(runtime, memory_changes);
+		NotingImageHeap noting(runtime.image_heap, lookahead);
+		auto            walk = runtime;
+		walk.image_heap      = &noting;
+		return MaterializeHere(walk, memory_changes);
 	}
-	if (lookahead->GetMode() == Lookahead::Mode::Verify) {
+	if (lookahead->Verifying()) {
 		// The walk here decides; the resolution must agree with it.
 		const bool done = MaterializeHere(runtime, memory_changes);
 		Add(Counter::LaVerified);
@@ -1597,15 +1627,16 @@ void PipelineCache::TranslateComputeAhead(const HW::CsStageRegisters& regs,
 	m_translators.Post([this, job = std::move(job)] { TranslateAhead(*job); });
 }
 
-// KYTY_LOOKAHEAD. Programs the resolve thread may walk: never removed (see the skip paths), their
-// plan never replaced (no call source, no stored plan left to take), and walks that do not need
-// command-thread state the walk ahead cannot use (call-source reads, heap rows).
+// KYTY_LOOKAHEAD. Programs the helpers may walk: never removed (see the skip paths), their plan
+// never replaced (no call source, no stored plan left to take), and walks that do not need
+// command-thread state the walk ahead cannot use (call-source reads). Image-heap and heap-row
+// acquisitions are predicted and repeated by the command thread (Lookahead::Take).
 void PipelineCache::PublishForLookahead(const ProgramKey& key, Program& program) {
 	// Decided once: none of this changes for a program without a call source or stored plan.
 	if (program.stored_plan == nullptr) program.lookahead_checked = true;
 	if (program.call_source != nullptr || program.skip_dispatch || program.stored_plan != nullptr ||
 	    program.resource_plan.srt_code == nullptr || !program.resource_plan.source_reads.empty() ||
-	    !program.resource_plan.resource_tracking_complete || MayUseHeapRows(program.resource_plan)) {
+	    !program.resource_plan.resource_tracking_complete) {
 		return;
 	}
 	program.lookahead = true;
@@ -1619,8 +1650,10 @@ void PipelineCache::UpdateLookahead() {
 	if (m_lookahead == nullptr || !Common::RuntimeToggles::Enabled()) return;
 	static uint32_t calls = 0;
 	if ((calls++ & 0xffu) != 0) return;
-	const int toggle = Common::RuntimeToggles::Find("lookahead");
-	if (toggle >= 0) m_lookahead->SetActive(toggle != 0);
+	// A missing line means the environment's setting (on): an A/B arm without the line is on again.
+	m_lookahead->SetActive(Common::RuntimeToggles::Find("lookahead") != 0);
+	// lookahead_verify=1: hits are walked inline again and compared (as KYTY_LOOKAHEAD=verify).
+	m_lookahead->SetVerify(Common::RuntimeToggles::Find("lookahead_verify") > 0);
 }
 
 void PipelineCache::LookaheadStage(ShaderType stage, const ShaderParams& params,
@@ -2091,8 +2124,21 @@ PipelineCache::PipelineCache(GraphicContext& graphics,
 	MarkProgramsKnown();
 	if (const auto mode = Lookahead::EnvMode(); mode != Lookahead::Mode::Off) {
 		m_lookahead = std::make_unique<Lookahead>(mode, LookaheadHooks());
-		std::printf("Lookahead: resource walks ahead of the command thread (%s)\n",
-		            mode == Lookahead::Mode::Verify ? "verify" : "on");
+		m_lookahead->SetImageHeapPresent(m_image_heap != nullptr);
+		std::printf("Lookahead: resource walks ahead of the command thread (%s, %u helpers)\n",
+		            mode == Lookahead::Mode::Verify ? "verify" : "on", Lookahead::EnvHelpers());
+	}
+}
+
+void PipelineCache::SetHeapRows(HeapRows* rows) {
+	m_heap_rows = rows;
+	if (m_lookahead != nullptr && rows != nullptr) {
+		m_lookahead->SetRowPeek(
+		    [](void* context, uint64_t shader, uint32_t source, uint64_t count,
+		       ShaderRecompiler::IR::HeapRowView& view) {
+			    return static_cast<HeapRows*>(context)->Peek(shader, source, count, view);
+		    },
+		    rows);
 	}
 }
 
