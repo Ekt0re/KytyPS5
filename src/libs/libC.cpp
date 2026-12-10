@@ -25,10 +25,29 @@
 #include <fmt/format.h>
 #include <list>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace Libs {
+
+namespace {
+
+struct GuestEnvironment {
+	std::mutex                                   mutex;
+	std::unordered_map<std::string, std::string> vars;
+};
+
+GuestEnvironment& GetGuestEnvironment() {
+	static GuestEnvironment env;
+	return env;
+}
+
+bool ValidEnvironmentName(const char* name) {
+	return name != nullptr && name[0] != '\0' && std::strchr(name, '=') == nullptr;
+}
+
+} // namespace
 
 namespace LibC {
 
@@ -305,13 +324,17 @@ static KYTY_SYSV_ABI int setenv(const char* name, const char* value, int overwri
 	     "\t overwrite = %d\n",
 	     (name != nullptr ? name : "<null>"), (value != nullptr ? value : "<null>"), overwrite);
 
-	if (name == nullptr || value == nullptr || name[0] == '\0' ||
-	    std::strchr(name, '=') != nullptr) {
+	if (!ValidEnvironmentName(name) || value == nullptr) {
 		*Posix::GetErrorAddr() = Posix::POSIX_EINVAL;
 		return -1;
 	}
 
 	// Guest environment changes must not leak into emulator host libraries.
+	auto&                 env = GetGuestEnvironment();
+	const std::lock_guard lock(env.mutex);
+	if (overwrite != 0 || env.vars.find(name) == env.vars.end()) {
+		env.vars[name] = value;
+	}
 	return 0;
 }
 
@@ -699,6 +722,20 @@ int KYTY_SYSV_ABI atoi(const char* str) {
 	return ::atoi(str);
 }
 
+char* KYTY_SYSV_ABI getenv(const char* name) {
+	PRINT_NAME();
+
+	if (!ValidEnvironmentName(name)) {
+		*Posix::GetErrorAddr() = Posix::POSIX_EINVAL;
+		return nullptr;
+	}
+
+	auto&                 env = GetGuestEnvironment();
+	const std::lock_guard lock(env.mutex);
+	const auto            it = env.vars.find(name);
+	return it != env.vars.end() ? it->second.data() : nullptr;
+}
+
 float KYTY_SYSV_ABI sinf(float x) {
 	return std::sin(x);
 }
@@ -769,6 +806,7 @@ LIB_DEFINE(InitLibcInternal_1) {
 	LIB_FUNC("QxmSHBCuKTk", LibcInternal::strtoul);
 	LIB_FUNC("zlfEH8FmyUA", LibcInternal::strtoul);
 	LIB_FUNC("fPxypibz2MY", LibcInternal::atoi);
+	LIB_FUNC("smbQukfxYJM", LibcInternal::getenv);
 	LIB_FUNC("Q4rRL34CEeE", LibcInternal::sinf);
 	LIB_FUNC("-P6FNMzk2Kc", LibcInternal::cosf);
 	LIB_FUNC("pztV4AF18iI", LibcInternal::sincosf);
