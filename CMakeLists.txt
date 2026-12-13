@@ -1075,6 +1075,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
 	add_test(NAME buffer_cache_detached_download
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-detached-only)
+	add_test(NAME texture_cache_partly_mapped
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --partly-mapped-texture-only)
 	add_test(NAME color_render_target_1d
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
 
