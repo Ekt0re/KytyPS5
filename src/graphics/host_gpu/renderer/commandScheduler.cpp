@@ -259,7 +259,13 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 	operation();
 }
 
-bool CommandScheduler::HasPendingPriorityOperations(std::optional<GuestRange> range) {
+bool CommandScheduler::HasPriorityOperationsSince(uint64_t tick) {
+	std::lock_guard lock(m_operation_mutex);
+	return m_priority_active_tick >= tick ||
+	       (!m_priority_operations.empty() && m_priority_operations.back().tick >= tick);
+}
+
+bool CommandScheduler::HasPendingPriorityOperations() {
 	std::lock_guard lock(m_operation_mutex);
 	if (!range) {
 		return !m_priority_operations.empty() || m_priority_active_tick != 0;
