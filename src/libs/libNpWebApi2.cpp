@@ -34,14 +34,16 @@ struct NpWebApi2MemoryPoolStats {
 static std::mutex            g_np_webapi2_context_mutex;
 static std::map<int, size_t> g_np_webapi2_contexts;
 
-struct NpWebApi2PushEventFilter {
-	int lib_ctx_id = 0;
-	int handle_id  = 0;
+struct NpWebApi2PushEventCallback {
+	int   user_context_id = 0;
+	int   filter_id       = 0;
+	void* callback        = nullptr;
+	void* user_arg        = nullptr;
 };
 
-static std::mutex                              g_push_event_filter_mutex;
-static std::map<int, NpWebApi2PushEventFilter> g_push_event_filters;
-static int                                     g_next_push_event_filter_id = 1;
+static std::mutex                                g_push_event_callback_mutex;
+static std::map<int, NpWebApi2PushEventCallback> g_push_event_callbacks;
+static int                                       g_next_push_event_callback_id = 1;
 
 struct NpWebApi2ResponseInformationOption {
 	int32_t http_status;
@@ -358,9 +360,15 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventRegisterCallback(int user_context_id,
 	LOGF("\t callback        = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(callback));
 	LOGF("\t user_arg        = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(user_arg));
 
-	static int callback_id = 1;
+	if (user_context_id <= 0 || filter_id <= 0 || callback == nullptr) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
 
-	return callback_id++;
+	std::lock_guard callback_lock(g_push_event_callback_mutex);
+	const int       callback_id         = g_next_push_event_callback_id++;
+	g_push_event_callbacks[callback_id] = {user_context_id, filter_id, callback, user_arg};
+
+	return callback_id;
 }
 
 static int KYTY_SYSV_ABI NpWebApi2PushEventDeleteFilter(int lib_ctx_id, int filter_id) {
@@ -399,7 +407,18 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventUnregisterCallback(int user_context_i
 	LOGF("\t user_context_id = %d\n", user_context_id);
 	LOGF("\t callback_id     = %d\n", callback_id);
 
-	return 0;
+	if (user_context_id <= 0 || callback_id <= 0) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	std::lock_guard callback_lock(g_push_event_callback_mutex);
+	const auto      it = g_push_event_callbacks.find(callback_id);
+	if (it == g_push_event_callbacks.end() || it->second.user_context_id != user_context_id) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	g_push_event_callbacks.erase(it);
+	return OK;
 }
 
 static void KYTY_SYSV_ABI NpWebApi2CheckTimeout() {
