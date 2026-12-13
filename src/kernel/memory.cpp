@@ -1876,14 +1876,20 @@ static int UnmapMemory(uint64_t vaddr, size_t len, Graphics::RangeSet* already_g
 	     "\t len   = 0x%016" PRIx64 "\n",
 	     vaddr, len);
 
-	if (!AlignUnmapRange(vaddr, len, &len)) {
+	constexpr uint64_t page_size   = 0x4000;
+	constexpr uint64_t address_end = 0x800000000000;
+
+	const uint64_t start = vaddr & ~(page_size - 1);
+	const uint64_t size  = (vaddr - start + len + page_size - 1) & ~(page_size - 1);
+	if (len == 0 || start < page_size || start > address_end || size > address_end - start) {
 		return KERNEL_ERROR_EINVAL;
 	}
-	std::vector<VirtualRanges::Range> ranges;
-	if (!g_virtual_ranges->QuerySpan(vaddr, len, &ranges)) {
-		return KERNEL_ERROR_EACCES;
+	if (size == 0) {
+		return OK;
 	}
-	UnmapMemoryOwners(ranges, [] {}, already_gpu_unmapped);
+	std::vector<VirtualRanges::Range> ranges;
+	g_virtual_ranges->QueryFragments(start, size, &ranges);
+	UnmapMemoryOwners(ranges, [] {});
 	return OK;
 }
 
